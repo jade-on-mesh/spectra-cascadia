@@ -22,7 +22,7 @@
 #define RADIOLIB_SX126X_IRQ_RX_DONE 0x2
 #define RADIOLIB_SX126X_IRQ_TX_DONE 0x1
 #define RADIOLIB_SX126X_CMD_GET_RSSI_INST 0x15
-struct Module { Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&) {} int16_t SPIreadStream(uint16_t, uint8_t* d, size_t) { *d = 220; return 0; } };
+struct Module { Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&) {} uint8_t crc_reg = 0x10; uint8_t SPIreadRegister(uint32_t) { return crc_reg; } int16_t SPIreadStream(uint16_t, uint8_t* d, size_t) { *d = 220; return 0; } };
 struct SX1262 {
   Module* m;
   SX1262(Module* mm) : m(mm) {}
@@ -39,8 +39,9 @@ struct SX1262 {
   int startTransmit(const uint8_t* b, size_t n) { memcpy(last_tx, b, n); last_tx_len = n; tx_count++; return 0; }
   int finishTransmit() { return 0; }
   uint8_t randomByte() { return 0x5A; }
-  size_t getPacketLength() { return 0; }
-  int readData(uint8_t*, size_t) { return 0; }
+  uint8_t rx_buf[256]; size_t rx_len = 0;   // next received packet
+  size_t getPacketLength() { return rx_len; }
+  int readData(uint8_t* d, size_t n) { memcpy(d, rx_buf, n); return 0; }
   float getSNR() { return 0; }
   float getRSSI() { return 0; }
   int16_t setOutputPower(int) { return 0; }

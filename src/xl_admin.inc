@@ -12,8 +12,9 @@
 #define XL_MAX_CLIENTS   12
 #define XL_MAX_NEIGHB    128      // upstream: 50 full keys; we keep 8-byte prefixes (the app asks for 4)
 #define XL_NB_PFX        8
-#define PERM_ACL_GUEST   0
-#define PERM_ACL_ADMIN   3
+#define PERM_ACL_GUEST     0
+#define PERM_ACL_READ_ONLY 1
+#define PERM_ACL_ADMIN     3
 #define RESP_SERVER_LOGIN_OK 0
 #define REQ_TYPE_GET_STATUS         0x01
 #define REQ_TYPE_KEEP_ALIVE         0x02
@@ -36,13 +37,17 @@
 struct XlClient {
     uint8_t  pub[32];
     uint8_t  secret[32];
-    uint32_t last_ts;
+    uint32_t last_ts;          // logins and CLI text, by their clock
+    uint32_t last_req_ts;      // requests (upstream 1.19 last_req_timestamp), by their clock
     uint8_t  perms;            // PERM_ACL_* (0xFF = empty slot)
+    uint8_t  shared;           // logged in with the guest or read-only password: never saved (shared_login)
     uint8_t  out_len;          // packed path_len byte, or OUT_PATH_UNKNOWN
     uint8_t  out_path[MAX_PATH_SIZE];
     uint32_t last_active_up;
 };
 static XlClient xl_clients[XL_MAX_CLIENTS];
+// Entries kept in the saved admin list: not guests, not shared-password logins.
+static bool xl_saved(const XlClient& c) { return c.perms != 0xFF && c.perms != PERM_ACL_GUEST && !c.shared; }
 
 struct XlNeighbour { uint8_t pfx[XL_NB_PFX]; uint32_t heard_up; int8_t snr4, rssi; uint16_t count; };   // 16 bytes
 static XlNeighbour xl_nb[XL_MAX_NEIGHB];
@@ -61,7 +66,7 @@ static uint32_t fnv_step(uint32_t h, uint32_t w) { h ^= w; return h * 16777619UL
 static void xl_acl_save(void) {
     uint32_t words[ACL_REC_WORDS];
     uint32_t n = 0;
-    for (int i = 0; i < XL_MAX_CLIENTS; i++) if (xl_clients[i].perms != 0xFF && xl_clients[i].perms != PERM_ACL_GUEST) n++;
+    for (int i = 0; i < XL_MAX_CLIENTS; i++) if (xl_saved(xl_clients[i])) n++;
     HAL_FLASH_Unlock();
     flash_erase(ACL_ADDR);
     uint32_t a = ACL_ADDR, h = 0x811C9DC5UL;
@@ -69,7 +74,7 @@ static void xl_acl_save(void) {
     for (int k = 0; k < 3; k++) { HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, a, hdr[k]); a += 4; h = fnv_step(h, hdr[k]); }
     for (int i = 0; i < XL_MAX_CLIENTS; i++) {
         const XlClient& c = xl_clients[i];
-        if (c.perms == 0xFF || c.perms == PERM_ACL_GUEST) continue;
+        if (!xl_saved(c)) continue;
         memcpy(words, c.pub, 32); memcpy(words + 8, c.secret, 32);
         words[16] = c.last_ts; words[17] = c.perms;
         for (int k = 0; k < ACL_REC_WORDS; k++) { HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, a, words[k]); a += 4; h = fnv_step(h, words[k]); }
@@ -83,6 +88,59 @@ static void xl_acl_touch_regions(void) { xl_disc_ts = clock_now(); xl_acl_save()
 static uint32_t xl_disc_mod(void) { return xl_disc_ts; }
 
 static uint8_t  xl_reply[180];
+static uint16_t xl_err_flags = 0;                   // status err_events (sticky, as upstream _err_flags)
+#define ERR_EVENT_DIAG1 (1 << 8)                     // a CLI text that isn't valid UTF-8 (upstream 1.19)
+
+// ReplyEchoGuard (upstream 1.19 security fix): FNV-1a hashes of the last 16 CLI replies'
+// plaintext (timestamp, flags, text). A captured reply sent back to us with the two hash
+// bytes swapped decrypts with the same shared secret; it must not run as a command.
+static uint32_t xl_echo[16];
+static uint8_t  xl_echo_next = 0;
+static uint32_t xl_echo_hash(const uint8_t* p, int len) {
+    uint32_t h = 2166136261UL;
+    for (int i = 0; i < len; i++) h = (h ^ p[i]) * 16777619UL;
+    return h ? h : 1;
+}
+static void xl_echo_note(const uint8_t* p, int len) { xl_echo[xl_echo_next] = xl_echo_hash(p, len); xl_echo_next = (xl_echo_next + 1) & 15; }
+static bool xl_echo_match(const uint8_t* p, int len) {
+    uint32_t h = xl_echo_hash(p, len);
+    for (int i = 0; i < 16; i++) if (xl_echo[i] == h) return true;
+    return false;
+}
+
+// mesh::isValidUtf8TextAndPadding (upstream 1.19): UTF-8 text without control characters
+// (tab/CR/LF allowed), then zero padding; one non-zero "attempt" byte may follow the NUL.
+static bool xl_valid_text(const uint8_t* d, int len) {
+    int i = 0, nul = -1;
+    while (i < len) {
+        uint8_t b = d[i];
+        if (nul >= 0) {
+            if (b && !(i == nul + 1 && b >= 4 && b != 0xFF)) return false;
+            i++;
+        } else if (!b) { nul = i++; }
+        else {
+            int n;
+            if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') return false;
+            else if (b <= 0x7F) n = 1;
+            else if (b >= 0xC2 && b <= 0xDF) n = 2;
+            else if (b >= 0xE0 && b <= 0xEF) n = 3;
+            else if (b >= 0xF0 && b <= 0xF4) n = 4;
+            else return false;
+            if (i + n > len) return false;
+            for (int k = 1; k < n; k++) if ((d[i + k] & 0xC0) != 0x80) return false;
+            i += n;
+        }
+    }
+    return true;
+}
+
+// upstream 1.19: the admin, guest and read-only passwords must all differ (exact reply text)
+static const char* pw_clash(char which, const char* v) {
+    if (!v[0]) return NULL;
+    if (which == 'p') return !strcmp(v, auth.guest_pw) || (ro.ro_pw[0] && !strcmp(v, ro.ro_pw)) ? "Error, must differ from guest and ro passwords" : NULL;
+    if (which == 'g') return !strcmp(v, auth.admin_pw) || !strcmp(v, ro.ro_pw) ? "Error, must differ from admin and ro passwords" : NULL;
+    return !strcmp(v, auth.admin_pw) || !strcmp(v, auth.guest_pw) ? "Error, must differ from admin and guest passwords" : NULL;
+}
 static uint32_t xl_last_unique = 0;
 static uint32_t xl_reboot_at = 0;
 static uint32_t stat_logins = 0;
@@ -247,20 +305,29 @@ static XlClient* xl_find(const uint8_t* pub) {
     return NULL;
 }
 
-static XlClient* xl_put(const uint8_t* pub) {
+// ClientACL::putClient (upstream 1.19): an empty slot, else the least recently active
+// unsaved entry (guest / shared-password login), else - not for a shared-password
+// login - the least recently active saved non-admin. Admins are never evicted: with no
+// candidate it returns NULL (a login from a new key used to silently drop an admin).
+static XlClient* xl_put(const uint8_t* pub, bool shared) {
     XlClient* c = xl_find(pub);
     if (c) return c;
-    int s = 0;                                       // empty slot, else least recently active guest, else oldest
-    for (int i = 0; i < XL_MAX_CLIENTS; i++) {
-        if (xl_clients[i].perms == 0xFF) { s = i; break; }
-        bool ig = xl_clients[i].perms != PERM_ACL_ADMIN, sg = xl_clients[s].perms != PERM_ACL_ADMIN;
-        if ((ig && !sg) || (ig == sg && xl_clients[i].last_active_up < xl_clients[s].last_active_up)) s = i;
+    XlClient *old = NULL, *old_unsaved = NULL;
+    for (int i = 0; i < XL_MAX_CLIENTS && !c; i++) {
+        XlClient* x = &xl_clients[i];
+        if (x->perms == 0xFF) c = x;
+        else if (x->perms != PERM_ACL_ADMIN) {
+            if (!xl_saved(*x) && (!old_unsaved || x->last_active_up < old_unsaved->last_active_up)) old_unsaved = x;
+            if (!old || x->last_active_up < old->last_active_up) old = x;
+        }
     }
-    c = &xl_clients[s];
+    if (!c) c = old_unsaved ? old_unsaved : shared ? NULL : old;
+    if (!c) return NULL;
     memset(c, 0, sizeof(*c));
     memcpy(c->pub, pub, 32);
     c->out_len = OUT_PATH_UNKNOWN;
     c->perms = PERM_ACL_GUEST;
+    c->shared = shared;
     return c;
 }
 
@@ -394,13 +461,14 @@ static int xl_login(XlClient** out, const uint8_t* sender_pub, const uint8_t* se
     XlClient* c = NULL;
     // Blank password: a known admin may reconnect. A cached guest must pass the
     // current guest policy again (Halo Keymind Cascade 1.18.0.1).
-    if (!pw[0]) { c = xl_find(sender_pub); if (c && c->perms == PERM_ACL_GUEST) c = NULL; }
+    if (!pw[0]) { c = xl_find(sender_pub); if (c && !xl_saved(*c)) c = NULL; }   // (read-only logins too)
     if (c) {
         if (ts <= c->last_ts) { LOGLN("  login: replay"); xl_lh_record(sender_pub, LH_REPLAY); return 0; }
         c->last_ts = ts;
     } else {
         uint8_t perms;
         if (auth.admin_pw[0] && !strcmp(pw, auth.admin_pw)) perms = PERM_ACL_ADMIN;
+        else if (ro.ro_pw[0] && !strcmp(pw, ro.ro_pw)) perms = PERM_ACL_READ_ONLY;   // upstream 1.19 ro.password
         else if (bp.guest_on && !strcmp(pw, auth.guest_pw)) perms = PERM_ACL_GUEST;
         else {
             LOGLN("  login: refused");
@@ -408,13 +476,18 @@ static int xl_login(XlClient** out, const uint8_t* sender_pub, const uint8_t* se
             if (pw[0]) xl_login_result(false);       // a blank password isn't a guess
             return 0;
         }
-        c = xl_put(sender_pub);
+        bool shared = perms != PERM_ACL_ADMIN;      // guest / read-only password: RAM only
+        c = xl_put(sender_pub, shared);
+        if (!c) { LOGLN("  login: access list full"); xl_lh_record(sender_pub, LH_REPLAY); return 0; }
         if (ts <= c->last_ts) { LOGLN("  login: replay"); xl_lh_record(sender_pub, LH_REPLAY); return 0; }
-        bool changed = c->perms != perms;
         c->last_ts = ts;
-        c->perms = perms;
+        if (!shared || !xl_saved(*c)) {              // a shared password doesn't change a saved entry
+            bool changed = c->perms != perms || c->shared != shared;
+            c->perms = perms;
+            c->shared = shared;
+            if (changed && !shared) xl_acl_dirty();
+        }
         memcpy(c->secret, secret, 32);
-        if (changed && perms != PERM_ACL_GUEST) xl_acl_dirty();
     }
     xl_lh_record(sender_pub, LH_ACCEPTED);
     c->last_active_up = uptime_s();
@@ -422,7 +495,7 @@ static int xl_login(XlClient** out, const uint8_t* sender_pub, const uint8_t* se
     if (flood) c->out_len = OUT_PATH_UNKNOWN;        // rediscover the route
     *out = c;
     stat_logins++;
-    LOGLN(c->perms == PERM_ACL_ADMIN ? "  login: admin" : "  login: guest");
+    LOGLN(c->perms == PERM_ACL_ADMIN ? "  login: admin" : c->perms == PERM_ACL_GUEST ? "  login: guest" : "  login: read-only");
     uint32_t now = now_unique();
     memcpy(xl_reply, &now, 4);
     xl_reply[4] = RESP_SERVER_LOGIN_OK;
@@ -449,7 +522,7 @@ XL_HI static int xl_request(XlClient* c, uint32_t ts, const uint8_t* req, int le
             put32(p, stat_tx_air_ms / 1000); put32(p, uptime_s());
             put32(p, stat_flood_tx); put32(p, stat_direct_tx);
             put32(p, stat_flood_rx); put32(p, stat_direct_rx);
-            put16(p, 0); put16(p, (uint16_t)(int16_t)last_snr4);
+            put16(p, xl_err_flags); put16(p, (uint16_t)(int16_t)last_snr4);
             put16(p, 0); put16(p, 0);
             put32(p, stat_rx_air_ms / 1000); put32(p, stat_rx_err);
             return p - xl_reply;
@@ -582,10 +655,10 @@ XL_HI static bool xl_handle_for_us(const Pkt& p, int8_t snr4, int scope) {
 
         uint32_t ts; memcpy(&ts, data, 4);
         if (p.ptype == PT_REQ) {
-            if (ts <= c->last_ts) { LOGLN("  req: replay"); return true; }
+            if (ts <= c->last_req_ts) { LOGLN("  req: replay"); return true; }
             int rl = xl_request(c, ts, data + 4, n - 4);
             if (!rl) return true;
-            c->last_ts = ts;
+            c->last_req_ts = ts;
             xl_reply_route(c, c->secret, p, rl, scope);
             return true;
         }
@@ -594,6 +667,8 @@ XL_HI static bool xl_handle_for_us(const Pkt& p, int8_t snr4, int scope) {
         if (c->perms != PERM_ACL_ADMIN || n <= 5) return true;
         uint8_t flags = data[4] >> 2;
         if (flags != TXT_TYPE_PLAIN && flags != TXT_TYPE_CLI_DATA && flags != TXT_TYPE_CLI_COMMAND) return true;
+        if (!xl_valid_text(data + 5, n - 5)) { LOGLN("  cli: invalid text"); xl_err_flags |= ERR_EVENT_DIAG1; return true; }
+        if (xl_echo_match(data, 5 + strnlen((char*)data + 5, n - 5))) { LOGLN("  cli: our own reply echoed"); return true; }
         if (ts < c->last_ts) { LOGLN("  cli: replay"); return true; }
         bool retry = ts == c->last_ts;
         c->last_ts = ts;
@@ -619,6 +694,7 @@ XL_HI static bool xl_handle_for_us(const Pkt& p, int8_t snr4, int scope) {
             if (t == ts) t++;
             memcpy(temp, &t, 4);
             temp[4] = TXT_TYPE_CLI_DATA << 2;
+            xl_echo_note(temp, 5 + tl);
             q_mode = Q_REPLY;                          // tx.reply applies to admin CLI replies only
             xl_send_datagram(c, PT_TXT_MSG, temp, 5 + tl, p.hash_size, scope, CLI_REPLY_DELAY);
             q_mode = Q_FWD;

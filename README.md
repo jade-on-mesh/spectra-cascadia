@@ -64,6 +64,7 @@ room in the lower 62 KB for the server side of upstream `simple_repeater`:
 | `set guest on/off`, `get guests`, `get logins` (recent login attempts); `repeat.battery` / `flood.battery` (pause forwarding on a low battery) | ✓ (1.18.0.2) |
 | `radio2`: a second LoRa profile (e.g. MediaMesh) on the same radio, `radio2.cross`, `tx.reply` | ✓ (1.18.0.3) |
 | `discovery.node.responses` / `discovery.region.responses` on/off (stop answering discovery or region queries) | ✓ (1.18.0.4) |
+| `set/get ro.password` (read-only login role, official MeshCore 1.19) | ✓ (1.18.0.3.2) |
 | `get/set prv.key`, `erase`, `log` over the air | refused: USB only |
 
 **Login is off until you set a password over USB:**
@@ -73,7 +74,13 @@ password <admin password>        (max 15 characters; also works over the air)
 set guest.password <password>    (optional, read-only access)
 set guest on                     (guest logins are off until you turn them on)
 get guest.password
+set ro.password <password>       (optional, read-only role; 'set ro.password' alone clears it)
 ```
+
+The admin, guest and read-only passwords must all differ. Guest and read-only logins are
+kept in RAM only, can't push a saved entry (an admin, or a `setperm` entry) out of the
+12-entry access list, and don't change the role of a key that is already saved there.
+Admins are never pushed out: with 12 admins, a login from a new key is refused.
 
 An empty admin password never matches, and upstream's default `password` is **not** set.
 With `guest on` and an empty guest password, anyone can log in as a guest (read-only).

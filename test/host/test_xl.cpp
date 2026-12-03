@@ -342,6 +342,109 @@ int main() {
       CHECK(queued() == 1, "guest on + blank guest password: open guest access (as Halo Keymind Cascade)");
       clearq(); cli("set guest.password visitor"); }
 
+    // ── official MeshCore 1.19: read-only password, distinct passwords, shared-password logins
+    { std::string adm = auth.admin_pw;
+      CHECK(cli("get ro.password") == "> ", "1.19: ro.password empty by default (read-only logins off)");
+      CHECK(cli("set ro.password visitor") == "Error, must differ from admin and guest passwords"
+            && cli((std::string("set ro.password ") + adm).c_str()) == "Error, must differ from admin and guest passwords",
+            "1.19: ro.password must differ from the admin and guest passwords (upstream reply)");
+      CHECK(cli("set ro.password reader") == "OK" && cli("get ro.password") == "> reader", "1.19: set/get ro.password");
+      CHECK(cli("set guest.password reader") == "Error, must differ from admin and ro passwords"
+            && cli((std::string("set guest.password ") + adm).c_str()) == "Error, must differ from admin and ro passwords"
+            && !strcmp(auth.guest_pw, "visitor"), "1.19: guest.password must differ from the admin and ro passwords");
+      CHECK(cli("password reader") == "Error, must differ from guest and ro passwords"
+            && cli("password visitor") == "Error, must differ from guest and ro passwords"
+            && cli("set password visitor") == "Error, must differ from guest and ro passwords"
+            && auth.admin_pw == adm, "1.19: admin password must differ from the guest and ro passwords");
+      CHECK(ro.magic == RO_MAGIC && !strcmp(((const ConfigRo*)RO_ADDR)->ro_pw, "reader"), "1.19: ro.password saved in the settings page");
+
+      Client r; mk_client(r, 41);
+      login(r, "reader", ts_now++, false);
+      Pkt p; uint8_t d[200]; int n = open_reply(last_q(), r, p, d);
+      CHECK(n >= 13 && d[6] == 0 && d[7] == PERM_ACL_READ_ONLY, "1.19: read-only password logs in with perms 1 (not admin)");
+      CHECK(rcli(r, "get name", 1) == "<none>", "1.19: read-only login gets no CLI");
+      { uint8_t b[] = { REQ_TYPE_GET_STATUS, 0, 0, 0, 0 }; req(r, ts_now++, b, sizeof(b), PT_REQ);
+        CHECK(queued() == 1, "1.19: read-only login can read status"); }
+      xl_acl_save();
+      CHECK(xl_find(r.pub) && xl_find(r.pub)->shared && fake_acl[2] == 1, "1.19: read-only login is never saved (only the admin is)");
+      login(r, "", ts_now++, false);
+      CHECK(queued() == 0, "1.19: a read-only login can't come back with a blank password");
+
+      login(a, "visitor", ts_now++, false);
+      n = open_reply(last_q(), a, p, d);
+      CHECK(n >= 13 && d[7] == PERM_ACL_ADMIN && xl_find(a.pub)->perms == PERM_ACL_ADMIN && !xl_find(a.pub)->shared,
+            "1.19: an admin logging in with the guest password stays admin (shared passwords don't change saved entries)");
+      login(a, adm.c_str(), ts_now++, false); clearq();
+
+      CHECK(cli("set ro.password") == "OK" && cli("get ro.password") == "> ", "1.19: 'set ro.password' with no value clears it");
+      login(r, "reader", ts_now++, false);
+      CHECK(queued() == 0, "1.19: no read-only password: read-only login refused"); }
+
+    // ── official MeshCore 1.19 security patch: CLI reply echo, text validation, separate REQ counter
+    { // our CLI reply, captured and sent back with the two hash bytes swapped
+      clock_set(ts_now + 50);                                         // our reply's timestamp is ahead of the app's
+      uint8_t b[16]; b[0] = TXT_TYPE_CLI_DATA << 2; strcpy((char*)b + 1, "get name");
+      req(a, ts_now++, b, 9, PT_TXT_MSG);
+      TxItem* t = last_q(); Pkt p;
+      CHECK(t && parse(t->buf, t->len, p) && p.ptype == PT_TXT_MSG, "echo: CLI reply queued");
+      uint8_t pl[200]; memcpy(pl, p.payload, p.payload_len); pl[0] = p.payload[1]; pl[1] = p.payload[0];
+      int pn = p.payload_len;
+      uint8_t pk[255]; int n = mk_pkt(pk, (PT_TXT_MSG << 2) | ROUTE_DIRECT, NULL, 0, pl, pn);
+      clearq(); on_receive(pk, n, 20);
+      CHECK(queued() == 0, "1.19 sec: our own CLI reply sent back is not run as a command");
+      memset(xl_echo, 0, sizeof(xl_echo));
+      Pkt e; parse(pk, n, e); clearq(); xl_handle_for_us(e, 20, -1);   // (past the duplicate filter)
+      CHECK(queued() == 1, "(without the guard the echoed reply would have run)");
+      ts_now = clock_now() + 10;
+
+      xl_err_flags = 0;
+      CHECK(rcli(a, "get \xff name", 1) == "<none>" && (xl_err_flags & ERR_EVENT_DIAG1), "1.19 sec: CLI text that isn't UTF-8 refused, flagged");
+      CHECK(rcli(a, "get\x01name", 1) == "<none>", "1.19 sec: control characters refused");
+      CHECK(rcli(a, "get\tname", 1) != "<none>" && rcli(a, "set owner.info Caf\xc3\xa9", 1) == "OK", "1.19 sec: tab and UTF-8 text accepted");
+      uint8_t s[] = { REQ_TYPE_GET_STATUS, 0, 0, 0, 0 };
+      req(a, ts_now++, s, sizeof(s), PT_REQ);
+      uint8_t d[200]; int m = open_reply(last_q(), a, p, d); uint16_t ev; memcpy(&ev, d + 44, 2);
+      CHECK(m >= 56 && ev == ERR_EVENT_DIAG1, "1.19 sec: status err_events reports the DIAG1 flag");
+
+      uint8_t c2[16]; c2[0] = TXT_TYPE_CLI_DATA << 2; strcpy((char*)c2 + 1, "get name");
+      req(a, ts_now + 1000, c2, 9, PT_TXT_MSG);                      // CLI text far ahead…
+      req(a, ts_now++, s, sizeof(s), PT_REQ);                         // …doesn't block a request
+      CHECK(queued() == 1, "1.19 sec: requests keep their own replay counter (last_req_timestamp)");
+      ts_now += 2000; }
+
+    // ── official MeshCore 1.19: a full access list never loses an admin
+    { auto hexkey = [](uint8_t k) { char h[65]; uint8_t b[32]; for (int i = 0; i < 32; i++) b[i] = (uint8_t)(k * 17 + i * 3 + 7); to_hex(h, b, 32); return std::string(h); };
+      std::string last;
+      for (int k = 100; k < 100 + XL_MAX_CLIENTS + 2; k++) last = cli(("setperm " + hexkey(k) + " 3").c_str());
+      int admins = 0; for (int i = 0; i < XL_MAX_CLIENTS; i++) admins += xl_clients[i].perms == PERM_ACL_ADMIN;
+      CHECK(admins == XL_MAX_CLIENTS && xl_find(a.pub) && last == "Err - invalid params", "1.19: setperm into a list full of admins refused, no admin evicted");
+      Client z; mk_client(z, 42);
+      login(z, auth.admin_pw, ts_now++, false);
+      CHECK(queued() == 0 && !xl_find(z.pub), "1.19: admin-password login from a new key can't evict an admin");
+      XlClient* f = NULL; for (int i = 0; i < XL_MAX_CLIENTS; i++) if (&xl_clients[i] != xl_find(a.pub)) { f = &xl_clients[i]; break; }
+      char fh[65]; to_hex(fh, f->pub, 32);
+      CHECK(cli((std::string("setperm ") + fh + " 1").c_str()) == "OK" && f->perms == PERM_ACL_READ_ONLY && !f->shared, "setperm read-only (saved)");
+      login(z, "visitor", ts_now++, false);
+      CHECK(queued() == 0 && !xl_find(z.pub) && f->perms == PERM_ACL_READ_ONLY, "1.19: a guest login never evicts a saved entry");
+      login(z, auth.admin_pw, ts_now++, false);
+      CHECK(queued() == 1 && xl_find(z.pub) && xl_find(z.pub)->perms == PERM_ACL_ADMIN, "1.19: an admin login evicts the saved non-admin");
+      for (int i = 0; i < XL_MAX_CLIENTS; i++)                         // back to just the app admin
+          if (xl_clients[i].perms != 0xFF && memcmp(xl_clients[i].pub, a.pub, 32)) xl_clients[i].perms = 0xFF;
+      xl_acl_save(); clearq(); }
+
+    // ── official MeshCore 1.19: a received packet whose LoRa header has no CRC is an error
+    { Client q; mk_client(q, 43);
+      uint8_t pl[40]; for (int i = 0; i < 40; i++) pl[i] = (uint8_t)(i * 7 + 3);
+      radio.rx_len = mk_pkt(radio.rx_buf, (PT_TXT_MSG << 2) | ROUTE_FLOOD, &hop, 1, pl, 40);
+      uint32_t rx0 = stat_rx, err0 = stat_rx_err;
+      radio.m->crc_reg = 0; radio.irq = RADIOLIB_SX126X_IRQ_RX_DONE; clearq(); loop(); radio.irq = 0;
+      CHECK(stat_rx == rx0 && stat_rx_err == err0 + 1 && queued() == 0, "1.19: no-CRC packet counted as a receive error, not forwarded");
+      radio.m->crc_reg = 0x10; pl[0] ^= 1;
+      radio.rx_len = mk_pkt(radio.rx_buf, (PT_TXT_MSG << 2) | ROUTE_FLOOD, &hop, 1, pl, 40);
+      radio.irq = RADIOLIB_SX126X_IRQ_RX_DONE; loop(); radio.irq = 0;
+      CHECK(stat_rx == rx0 + 1 && stat_rx_err == err0 + 1, "1.19: packet with CRC received normally");
+      radio.rx_len = 0; clearq(); }
+
     // ── anonymous clock query (BASIC), answered along the supplied reply path
     { Client s; mk_client(s, 22);
       uint32_t ts = ts_now++; uint8_t data[16]; memcpy(data, &ts, 4); data[4] = ANON_REQ_TYPE_BASIC; data[5] = 1; data[6] = 0x42;

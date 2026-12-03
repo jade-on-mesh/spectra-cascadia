@@ -1,6 +1,6 @@
 /*
  * Spectra-Cascadia — Native MeshCore Repeater for STM32F103C8T6 + SX1262 (DX-LR30)
- * Version: 1.18.0.3.1 (Halo Keymind Cascade 1.18.0.3, on official MeshCore 1.18.0, + Spectra-Cascadia release 1)
+ * Version: 1.18.0.3.2 (Halo Keymind Cascade 1.18.0.3, on official MeshCore 1.18.0, + Spectra-Cascadia release 2; ports from official 1.19.0)
  *
  * Built with -DSPECTER_XL (the "XL" 128 KB build) it also accepts logins from the
  * normal MeshCore app: status, telemetry, neighbours and the full CLI over the air.
@@ -48,7 +48,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.18.0.3.1" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.18.0.3.2" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -349,6 +349,19 @@ static_assert(sizeof(ConfigCal) % 4 == 0, "word-aligned config");
 static_assert(sizeof(Config) + sizeof(ConfigExt) + sizeof(ConfigAuth) + sizeof(ConfigApp) + sizeof(ConfigMore) + sizeof(ConfigPow) + sizeof(ConfigR2) + sizeof(ConfigCal) <= PAGE_SIZE, "config must fit one flash page");
 static uint32_t cal_checksum(const ConfigCal& c) { return fnv_words(&c, offsetof(ConfigCal, check) / 4); }
 static uint32_t cal_vref(void) { return cal.vref_mv ? cal.vref_mv : 1200; }
+
+// XL: read-only login password (upstream 1.19 ro.password; empty = read-only logins off).
+#define RO_MAGIC 0x31525053UL    // "SPR1"
+struct ConfigRo {
+    uint32_t magic;
+    char     ro_pw[16];
+    uint32_t check;
+};
+static ConfigRo ro;
+#define RO_ADDR (CAL_ADDR + sizeof(ConfigCal))
+static_assert(sizeof(ConfigRo) % 4 == 0, "word-aligned config");
+static_assert(sizeof(Config) + sizeof(ConfigExt) + sizeof(ConfigAuth) + sizeof(ConfigApp) + sizeof(ConfigMore) + sizeof(ConfigPow) + sizeof(ConfigR2) + sizeof(ConfigCal) + sizeof(ConfigRo) <= PAGE_SIZE, "config must fit one flash page");
+static uint32_t ro_checksum(const ConfigRo& c) { return fnv_words(&c, offsetof(ConfigRo, check) / 4); }
 #endif
 
 // retry.preset values (mikecarper/MeshCore Halo/Keymind defaults)
@@ -538,6 +551,10 @@ static void cfg_save(void) {
     w = (const uint32_t*)&cal;
     for (unsigned i = 0; i < sizeof(ConfigCal) / 4; i++)
         HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, CAL_ADDR + i * 4, w[i]);
+    ro.check = ro_checksum(ro);
+    w = (const uint32_t*)&ro;
+    for (unsigned i = 0; i < sizeof(ConfigRo) / 4; i++)
+        HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, RO_ADDR + i * 4, w[i]);
 #endif
     HAL_FLASH_Lock();
 #ifdef SPECTER_XL
@@ -815,6 +832,9 @@ class Radio : public SX1262 {
 public:
     Radio(Module* m) : SX1262(m) {}
     uint32_t packetStatus() { return getPacketStatus(); }
+#ifdef SPECTER_XL
+    bool rxHadCrc() { return getMod()->SPIreadRegister(0x076B) & 0x10; }   // REG_FREQ_ERROR_RX_CRC bit 4 (getLoRaRxHeaderInfo)
+#endif
     int rssiInst() { uint8_t r = 0; getMod()->SPIreadStream(RADIOLIB_SX126X_CMD_GET_RSSI_INST, &r, 1); return -(int)r / 2; }
 };
 #ifdef SPECTER_XL
@@ -2898,6 +2918,7 @@ XL_HI static void handle_get(const char* k, char* reply) {
     }
 #ifdef SPECTER_XL
     else if (!strcmp(k, "guest.password"))     sprintf(reply, "> %s", auth.guest_pw);
+    else if (!strcmp(k, "ro.password"))        sprintf(reply, "> %s", ro.ro_pw);
     else if (!strcmp(k, "allow.read.only"))    sprintf(reply, "> %s", app.allow_ro ? "on" : "off");
     else if (!strcmp(k, "radio.rxgain"))       sprintf(reply, "> %s", app.rxgain ? "on" : "off");
     else if (!strcmp(k, "multi.acks"))         sprintf(reply, "> %d", app.multi_acks);
@@ -3176,10 +3197,17 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
         cfg_save();
         sprintf(reply, "OK - %s %s", k, v);
         return;
+    } else if (!strcmp(k, "ro.password")) {           // upstream 1.19; no value clears it
+        if (strlen(v) > 15) { strcpy(reply, "Error, max 15 characters"); return; }
+        if (pw_clash('r', v)) { strcpy(reply, pw_clash('r', v)); return; }
+        strcpy(ro.ro_pw, v);
 #endif
     } else if (!strcmp(k, "password") || !strcmp(k, "guest.password")) {
 #ifdef SPECTER_XL
         if (strlen(v) > 15) { strcpy(reply, "Error, max 15 characters"); return; }
+        // upstream 1.19: the admin, guest and read-only passwords must all differ
+        const char* err = pw_clash(k[0], v);
+        if (err) { strcpy(reply, err); return; }
         strcpy(k[0] == 'p' ? auth.admin_pw : auth.guest_pw, v);
         if (k[0] == 'g' && !bp.guest_on) done = "OK - guest logins are off (set guest on)";
 #else
@@ -3327,8 +3355,10 @@ XL_HI static void handle_command(char* cmd, char* reply) {
             c->perms = 0xFF;
         } else {
             if (n < 32) { strcpy(reply, "Err - invalid params"); return; }
-            c = xl_put(k);
+            c = xl_put(k, false);
+            if (!c) { strcpy(reply, "Err - invalid params"); return; }   // full of admins (upstream 1.19)
             c->perms = role;
+            c->shared = 0;
             ecdh(c->secret, k);
         }
         xl_acl_save();
@@ -3336,7 +3366,7 @@ XL_HI static void handle_command(char* cmd, char* reply) {
     } else if (!strcmp(cmd, "get acl")) {                // USB only
         Serial1.println("ACL:");
         for (int i = 0; i < XL_MAX_CLIENTS; i++) {
-            if (xl_clients[i].perms == 0xFF || xl_clients[i].perms == PERM_ACL_GUEST) continue;
+            if (!xl_saved(xl_clients[i])) continue;
             char hx[65]; to_hex(hx, xl_clients[i].pub, 32);
             Serial1.print("0"); Serial1.print(xl_clients[i].perms); Serial1.print(" "); Serial1.println(hx);
         }
@@ -3399,6 +3429,7 @@ XL_HI static void handle_command(char* cmd, char* reply) {
         const char* v = skip_ws(cmd + 8);           // upstream: "password <new admin password>"
         if (!*v) strcpy(reply, auth.admin_pw[0] ? "Error: give a new password" : "remote login is off (no password set)");
         else if (strlen(v) > 15) strcpy(reply, "Error, max 15 characters");
+        else if (pw_clash('p', v)) strcpy(reply, pw_clash('p', v));
         else { strcpy(auth.admin_pw, v); cfg_save(); sprintf(reply, "password now: %s", auth.admin_pw); }
 #else
         strcpy(reply, "Error: remote admin needs the XL (128 KB) build");
@@ -3564,6 +3595,12 @@ void setup(void) {
         memset(&cal, 0, sizeof(cal));                 // VREFINT 1200 mV, no offsets
         cal.magic = CAL_MAGIC;
     }
+    memcpy(&ro, (const void*)RO_ADDR, sizeof(ro));
+    if (ro.magic != RO_MAGIC || ro.check != ro_checksum(ro)) {
+        memset(&ro, 0, sizeof(ro));                   // no read-only password
+        ro.magic = RO_MAGIC;
+    }
+    ro.ro_pw[15] = 0;
     xl_init();
 #endif
     regions_rekey();
@@ -3672,6 +3709,9 @@ void loop(void) {
         uint8_t rxbuf[MAX_PKT];
         int len = (int)radio.getPacketLength();
         int state = (len > 0 && len < MAX_PKT) ? radio.readData(rxbuf, len) : RADIOLIB_ERR_PACKET_TOO_LONG;
+#ifdef SPECTER_XL                                   // (no room in the 62 KB build)
+        if (!radio.rxHadCrc()) state = RADIOLIB_ERR_CRC_MISMATCH;   // upstream 1.19: header without CRC → payload never checked
+#endif
         uint32_t ps = radio.packetStatus();
         int snr4 = (int8_t)((ps >> 8) & 0xFF);
         int rssi = -(int)(ps & 0xFF) / 2;

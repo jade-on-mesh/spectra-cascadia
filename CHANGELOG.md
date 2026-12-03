@@ -9,6 +9,51 @@ base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
 
+## [1.18.0.3.2] - 2026-12-03
+
+Rolls in the repeater-relevant changes from official MeshCore **1.19.0** (`repeater-v1.19.0`), which Halo Keymind
+Cascade hasn't picked up yet (still 1.18.0.3), so the version stays on the Keymind Cascade 1.18.0.3 base.
+**Auto-ported by the upstream-sync task and not yet tested on hardware.** The standard (62 KB) build is unchanged:
+everything here needs the XL build's remote login, and the one radio fix has no room there.
+
+### Security (XL)
+- A CLI reply captured over the air and sent back to the repeater with its two hash bytes swapped decrypts with the same shared secret and used to run as an admin command. The last 16 CLI replies are now remembered (as hashes) and an incoming command that matches one is ignored (upstream `ReplyEchoGuard`)
+- Remote CLI text must be valid UTF-8 without control characters (tab, CR and LF allowed), followed only by zero padding. Anything else is dropped and sets bit 8 (`ERR_EVENT_DIAG1`) of `err_events` in the status response
+- Requests (status, telemetry, neighbours, …) have their own replay counter, separate from logins and CLI text (upstream `last_req_timestamp`)
+- With the 12-entry access list full of admins, a login from a new key could silently push an admin out. Admins are now never evicted; the login (or `setperm`) is refused instead (`Err - invalid params` for `setperm`)
+
+### Added (XL)
+- `set ro.password <x>` / `get ro.password`: a read-only password. It logs in with permissions 1 (read-only role): status, telemetry and neighbours, no CLI. `set ro.password` with no value clears it (default: empty, read-only logins off)
+- The admin, guest and read-only passwords must all differ, with upstream's replies: `Error, must differ from guest and ro passwords` (`password`), `Error, must differ from admin and ro passwords` (`set guest.password`), `Error, must differ from admin and guest passwords` (`set ro.password`)
+
+### Changed (XL)
+- Guest and read-only logins are shared-password logins: kept in RAM only, never saved, and they can only replace other unsaved entries in the access list, never a saved one. An admin login replaces the least recently active unsaved entry first, then a saved non-admin. A key that is already saved (an admin, or a `setperm` entry) keeps its role when it logs in with the guest or read-only password. A read-only login, like a guest, can't come back with a blank password
+- A received packet whose LoRa header says it carries no CRC (so its payload was never checked) is counted as a receive error and dropped. XL only: the 62 KB build has no room for it
+
+### Upstream sync
+Range reviewed: meshcore-dev/MeshCore `repeater-v1.18.0` → `repeater-v1.19.0` ([cc2c3fa0](https://github.com/meshcore-dev/MeshCore/commit/cc2c3fa0e7e4af94dc0baeb966501174dc1538cf)). No new Halo Keymind Cascade version (still 1.18.0.3).
+
+Ported (XL):
+- [sec patch](https://github.com/meshcore-dev/MeshCore/commit/e4f89eb919dc6b749c67d057d87b0385c02d13e6): reply echo guard, UTF-8 text check with `ERR_EVENT_DIAG1`, separate request replay counter
+- [Fix bug where a login from a new identity silently removes an admin](https://github.com/meshcore-dev/MeshCore/commit/d6045b5732e7cefc8ea0ebe297e6339739fdb86f)
+- [Add a read-only password for repeaters and sensors](https://github.com/meshcore-dev/MeshCore/commit/50b7dd7301dec9beb9b18948aca41ae0f5fb9172) and [Track shared-password logins in RAM, tighten eviction and passwords](https://github.com/meshcore-dev/MeshCore/commit/0b1713f8dcd1928bbe2564288ba5f163f61f5047) (repeater parts; exact CLI names and replies)
+- [Drop received packets whose LoRa header says no CRC](https://github.com/meshcore-dev/MeshCore/commit/c79500e6ad08b9e41174f99ae199c93b89299c29) (XL only: 24 bytes, the standard build has 12 left)
+
+Already have:
+- [Scope 0 rule fixes](https://github.com/meshcore-dev/MeshCore/commit/bd882a2aa207e997e125c90afec16c437da399c1): transport code 0 already gets the un-scoped hop limit and the wildcard's flood policy
+- [Fix stack-buffer overflow in CLI reply buffers](https://github.com/meshcore-dev/MeshCore/commit/224658694ff722e4b1be17db1b1db1a72f855779): our reply buffer already holds the 3-byte tag + 160 characters
+- [Reapply runtime RX boosted gain on SX126x AGC reset](https://github.com/meshcore-dev/MeshCore/commit/a94f510f27f1fe8a783d819cbdb95c415cd436e7): our AGC reset is a warm sleep, and RadioLib keeps the gain in retention memory
+- [Refuse "nan" for the airtime factor](https://github.com/meshcore-dev/MeshCore/commit/83bd824f6c9b1b8e36f802a341d5b2201b647f7b): `af` / `dutycycle` use a fixed-point parser that already refuses it
+- [Initialize the RadioLib receive error counter](https://github.com/meshcore-dev/MeshCore/commit/f688d99bafb7701298cf9a8f89852ed8d1a57610); [Saturate duplicate packet stats](https://github.com/meshcore-dev/MeshCore/commit/26e438904e19e374c798ce2dfd4b453e0f40741c) and [negative TX power](https://github.com/meshcore-dev/MeshCore/commit/85ad886589e29ec1dfb3f41ab00f97f3adc6d730) (already noted in 1.18.0.3.1)
+
+Declined:
+- [Telemetry push to subscribers (REQ_TYPE_SUBSCRIBE / UNSUBSCRIBE) on repeaters](https://github.com/meshcore-dev/MeshCore/commit/7df63ae26e8cbf7654a7bc3499238eee104a6556): a sensor feature (per-client deltas and snapshots, ≈0.5 KB RAM) for a board that only has battery and MCU temperature
+- [get/set advert.loc](https://github.com/meshcore-dev/MeshCore/commit/bed72861924235a77fd71b6db0cc2e4902c112e4) and the GPS rework, GPS guard, `gps firstfix`: no GPS
+- [min/max/avg history queries](https://github.com/meshcore-dev/MeshCore/commit/25c1867bbd910099f2b6777c48c489789b8930df): reverted upstream before the release ([74f1f5a1](https://github.com/meshcore-dev/MeshCore/commit/74f1f5a156739558c6dc08e26ad4e63535c0a7c5))
+- CC310 mutex workaround (nRF52), BaseChatMesh fixes (companion), UI refactor, LR2021/LR11xx/kiss_modem, ESP32, displays, sensors: out of scope
+
+Size: standard image 63,468 bytes (20 left; EU 63,476, 12 left), no code change; XL lower 62 KB 50.1 KB used, static RAM 14,316 bytes (+144).
+
 ## [1.18.0.3.1] - 2026-11-16
 
 Rolls in the repeater-relevant changes from Halo Keymind Cascade **1.18.0.3** (preview `t096-v1.18.0.3-preview1`).
