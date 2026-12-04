@@ -135,6 +135,19 @@ int main() {
     printf("own hash %02x\n", own_pubkey[0]);
     CHECK(Serial1.out.find("App login: off") != std::string::npos, "fresh XL boot: app login off until a password is set");
 
+    // ── 1.19.0.1.1: cold-start repeat hold (Halo Keymind Cascade 1.19.0.1, REPEAT_STARTUP_MS)
+    { uint8_t pk[] = { (PT_GRP_TXT << 2) | ROUTE_FLOOD, 1, 0x45, 0x34, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+      clearq(); on_receive(pk, sizeof(pk), 0);
+      CHECK(cold_hold && queued() == 0 && !strcmp(reset_why, "power-on / brownout"), "power-on reset: nothing forwarded in the first 45 s");
+      CHECK(fake_ms < REPEAT_STARTUP_MS, "(still inside the window)");
+      fake_ms = REPEAT_STARTUP_MS - 1; bf_update(battery_mv());
+      CHECK(cold_hold, "the hold lasts until 45 s");
+      fake_ms = REPEAT_STARTUP_MS; bf_update(battery_mv());
+      CHECK(!cold_hold, "the hold ends at 45 s even on a quiet mesh (30 s battery check)");
+      pk[5] ^= 0x55; clearq(); on_receive(pk, sizeof(pk), 0);
+      CHECK(queued() == 1, "forwarding starts 45 s after power-on");
+      clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false; }
+
     // ── key agreement must match upstream's orlp ed25519_key_exchange, both ways
     { uint8_t opub[32], oprv[64]; ed25519_create_keypair(opub, oprv, cfg.privkey);
       CHECK(!memcmp(opub, own_pubkey, 32), "orlp and rweather derive the same public key from our seed");
@@ -225,7 +238,7 @@ int main() {
     { uint8_t b[] = { REQ_TYPE_GET_STATUS, 0, 0, 0, 0 };
       uint32_t ts = ts_now++; req(a, ts, b, sizeof(b), PT_REQ);
       Pkt p; uint8_t d[200]; int n = open_reply(last_q(), a, p, d);
-      uint32_t tag, up; memcpy(&tag, d, 4); memcpy(&up, d + 4 + 16, 4);
+      uint32_t tag, up; memcpy(&tag, d, 4); memcpy(&up, d + 4 + 20, 4);
       uint16_t bat; memcpy(&bat, d + 4, 2);
       CHECK(n >= 4 + 52 && p.ptype == PT_RESPONSE && p.route == ROUTE_DIRECT && p.hash_count == 1 && p.path[0] == hop,
             "status: RESPONSE sent direct along the learned path");
@@ -703,10 +716,10 @@ int main() {
             && last.find("shutting down until 3500 mV") != std::string::npos, "cutoff alert transmitted before standby");
       fake_bkp = 0; cli("set battery.cutoff off"); set_pin_mv(8, 1950, 3300);
       // boot alert a minute after an unplanned restart
-      fake_csr = (1UL << 29); setup(); clearq();
+      fake_csr = (1UL << 29); xl_boot_alert_done = false; setup(); clearq();   // RAM starts fresh on a real reset
       fake_ms += 61000; loop();
       CHECK(find_alert(key, txt) && txt.find("restarted (watchdog") != std::string::npos, "boot alert after a watchdog reset");
-      clearq(); cli("reboot"); fake_csr = (1UL << 28); setup(); fake_ms += 61000; loop();
+      clearq(); cli("reboot"); fake_csr = (1UL << 28); xl_boot_alert_done = false; setup(); fake_ms += 61000; loop();
       CHECK(!find_alert(key, txt), "no boot alert after a reboot command");
       cli("set alert.channel off"); xl_init(); login(a, "swordfish", ts_now++, false); clearq(); }
 
@@ -1007,9 +1020,11 @@ int main() {
       CHECK(cli_on(1) == 3 && cli_on(0) == 3, "tx.reply both: an admin CLI reply goes out on both profiles");
       CHECK(login_on(1) == 2 && login_on(0) == 1, "login replies follow crossing (cross off: the arrival profile), not tx.reply");
       cli("set tx.reply radio");  CHECK(cli_on(1) == 1, "tx.reply radio: radio only");
-      cli("set tx.reply radio2"); CHECK(cli_on(0) == 2, "tx.reply radio2: radio2 only");
+      cli("set tx.reply radio2"); CHECK(cli_on(1) == 2, "tx.reply radio2: radio2 only");
+      CHECK(cli_on(0) == 3, "1.19.0.1: tx.reply radio2, command on radio: answered on radio as well (adminReplyTxPolicy)");
       cli("set tx.reply auto");   CHECK(cli_on(1) == 2 && cli_on(0) == 1, "tx.reply auto: the profile the request came in on");
-      cli("set tx.reply off");    CHECK(cli_on(0) == 0 && login_on(0) == 1, "tx.reply off: admin CLI replies suppressed, login replies not");
+      cli("set tx.reply off");    CHECK(cli_on(1) == 0 && login_on(0) == 1, "tx.reply off: admin CLI replies suppressed, login replies not");
+      CHECK(cli_on(0) == 1, "1.19.0.1: tx.reply off, command on radio: still answered on radio");
       cli("set tx.reply both");
       // rx-only radio2
       cli("set radio2 911.15,250,7,5,rx"); fake_ms += 2100; loop();
@@ -1017,6 +1032,21 @@ int main() {
       CHECK(flood_on(1) == 0, "rx-only, cross off: nothing relayed from radio2");
       CHECK(cli_on(1) == 1 && cli("get tx.reply") == "> both (radio2 can't transmit)", "rx-only: admin CLI replies on radio only");
       CHECK(login_on(1) == 0, "rx-only, cross off: a login reply from radio2 has nowhere to go (as forwarding)");
+      cli("set tx.reply auto");   CHECK(cli_on(1) == 1, "1.19.0.1: rx-only radio2, tx.reply auto: answered on radio");
+      cli("set tx.reply radio2"); CHECK(cli_on(1) == 1, "1.19.0.1: rx-only radio2, tx.reply radio2: answered on radio");
+      cli("set tx.reply off");    CHECK(cli_on(1) == 0, "rx-only radio2, tx.reply off: no reply");
+      cli("set tx.reply both");
+      // 1.19.0.1: a login on an rx-only radio2 that can't answer is left for the copy on radio
+      { uint32_t ts = ts_now++; uint8_t data[32]; memcpy(data, &ts, 4); strcpy((char*)data + 4, "swordfish");
+        uint8_t pl[120]; pl[0] = own_pubkey[0]; memcpy(pl + 1, a.pub, 32);
+        int pn = 33 + c_enc(a.ss, pl + 33, data, 4 + 9);
+        uint8_t pk[200]; int n = mk_pkt(pk, (PT_ANON_REQ << 2) | ROUTE_DIRECT, NULL, 0, pl, pn);
+        xl_lg_n = 0; xl_lock_until = 0; uint32_t lg = stat_logins;
+        clearq(); rx_prof = 1; on_receive(pk, n, 20); rx_prof = 0;
+        CHECK(queued() == 0 && stat_logins == lg, "rx-only radio2 login: deferred (no reply, not counted)");
+        clearq(); on_receive(pk, n, 20);
+        CHECK(queued() == 1 && stat_logins == lg + 1, "the same login heard on radio is then answered (not a duplicate or replay)");
+        clearq(); }
       cli("set tx.reply both force"); CHECK(cli_on(1) == 3 && cli("get tx.reply") == "> both force", "tx.reply both force: admin CLI replies on rx-only radio2 too");
       CHECK(login_on(1) == 0, "force does not apply to login replies");
       cli("set tx.reply both"); cli("set radio2.cross on");
@@ -1141,6 +1171,124 @@ int main() {
       try { setup(); } catch (BootloaderEntered&) { entered = true; }
       CHECK(!entered && r2_active() == r2_active(), "the boot after that is normal");
       xl_init(); login(a, "swordfish", ts_now++, false); clearq(); }
+
+    // ── 1.19.0.1.1: Halo Keymind Cascade 1.19.0.1 ports
+    { auto nb = [](int k) { uint8_t v = own_pubkey[0] ^ (uint8_t)(0x21 * k); return v; };
+      // direct ACKs are marked seen only once queued
+      { clearq(); app.multi_acks = 0;
+        for (int i = 0; i < TXQ_SIZE; i++) { txq[i].used = true; txq[i].pri = 0; txq[i].prof = 0; txq[i].len = 10; txq[i].due = fake_ms + 600000; }
+        uint8_t pk[] = { (PT_ACK << 2) | ROUTE_DIRECT, 0x02, own_pubkey[0], nb(1), 0x71, 0x72, 0x73, 0x74 };
+        on_receive(pk, sizeof(pk), 0);
+        clearq(); on_receive(pk, sizeof(pk), 0);
+        CHECK(queued() == 1, "ACK dropped on a full queue is relayed when the previous hop resends it");
+        clearq(); on_receive(pk, sizeof(pk), 0);
+        CHECK(queued() == 0, "once queued, a repeat of the ACK is a duplicate"); clearq(); }
+      // ACK retries are cancelled only by the next hop's own copy (exact remaining path)
+      { uint8_t c0 = ext.d_count, hd = ext.d_heard; ext.d_count = 2; ext.d_heard = 0;
+        for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+        uint8_t pk[] = { (PT_ACK << 2) | ROUTE_DIRECT, 0x03, own_pubkey[0], nb(1), nb(2), 0x81, 0x82, 0x83, 0x84 };
+        clearq(); on_receive(pk, sizeof(pk), 0);
+        CHECK(queued() == 1 && rt_any(), "relayed ACK (2 hops left): retry armed");
+        uint8_t ec[] = { (PT_ACK << 2) | ROUTE_DIRECT, 0x01, nb(2), 0x81, 0x82, 0x83, 0x84 };
+        uint32_t e0 = stat_echo;
+        on_receive(ec, sizeof(ec), 0);
+        CHECK(rt_any() && stat_echo == e0, "an echo before our own ACK went out cancels nothing");
+        fake_ms += 10000; txq_service(0);
+        CHECK(queued() == 0, "our ACK sent");
+        uint8_t other[] = { (PT_ACK << 2) | ROUTE_DIRECT, 0x01, nb(3), 0x81, 0x82, 0x83, 0x84 };
+        on_receive(other, sizeof(other), 0);
+        CHECK(rt_any() && stat_echo == e0, "the same ACK on another return route is not our echo");
+        on_receive(ec, sizeof(ec), 0);
+        CHECK(!rt_any() && stat_echo == e0 + 1, "the next hop's copy (our path minus its hash) cancels the retry");
+        uint8_t tx[] = { (PT_TXT_MSG << 2) | ROUTE_DIRECT, 0x03, own_pubkey[0], nb(1), nb(2), 0xAA, 0xBB, 1, 2, 3, 4 };
+        clearq(); on_receive(tx, sizeof(tx), 0); fake_ms += 10000; txq_service(0);
+        uint8_t txe[] = { (PT_TXT_MSG << 2) | ROUTE_DIRECT, 0x01, nb(3), 0xAA, 0xBB, 1, 2, 3, 4 };
+        on_receive(txe, sizeof(txe), 0);
+        CHECK(!rt_any(), "other direct types keep the shorter-path echo rule");
+        ext.d_count = c0; ext.d_heard = hd; clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false; }
+      // TRACE layout
+      { uint8_t tr[] = { (PT_TRACE << 2) | ROUTE_DIRECT, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, own_pubkey[0], own_pubkey[1], nb(1) };
+        clearq(); on_receive(tr, sizeof(tr), 0);
+        CHECK(queued() == 0, "TRACE whose route isn't whole 2-byte hashes: dropped");
+        uint8_t tr2[] = { (PT_TRACE << 2) | ROUTE_DIRECT, 0x00, 1, 2, 3, 5, 5, 6, 7, 8, 0x01, own_pubkey[0], own_pubkey[1], nb(1), nb(2) };
+        clearq(); on_receive(tr2, sizeof(tr2), 0);
+        CHECK(queued() == 1, "well-formed 2-byte-hash TRACE: forwarded"); clearq(); }
+      // direct.retry.heard floor follows the arrival profile's SF
+      { uint8_t s2 = r2.sf; r2.sf = 12; rx_prof = 1;
+        CHECK(retry_floor4() == -80, "radio2 at SF12: retry SNR floor -20 dB");
+        rx_prof = 0; CHECK(retry_floor4() == 40 - 10 * cfg.sf, "radio: floor from its own SF");
+        r2.sf = s2; }
+      // CLI reply timestamps are reserved
+      { XlClient* c = xl_find(a.pub); c->last_ts = 0; xl_last_unique = 0;
+        uint32_t t0 = clock_now();
+        uint8_t b[16]; b[0] = TXT_TYPE_CLI_DATA << 2; strcpy((char*)b + 1, "get name");
+        req(a, t0, b, 9, PT_TXT_MSG);
+        uint32_t rt_ts = 0; bool got = false;
+        for (int i = 0; i < TXQ_SIZE; i++) { Pkt p; uint8_t d[220];
+            if (txq[i].used && open_reply(&txq[i], a, p, d) > 5 && p.ptype == PT_TXT_MSG) { memcpy(&rt_ts, d, 4); got = true; } }
+        CHECK(got && rt_ts != t0 && now_unique() > rt_ts, "CLI reply in the command's second: a new reserved timestamp (no wire-hash reuse)");
+        clearq(); }
+      // region unknown / wildcard exceptions / #BlackHole86 sink
+      { while (cfg.num_regions) { char b[40]; sprintf(b, "region remove %s", cfg.regions[cfg.num_regions - 1]); cli(b); }
+        uint8_t seq = 0;
+        auto scoped = [&](const char* scope, uint8_t ptype, uint8_t prof) {
+            uint8_t key[16]; region_key_for(scope, key);
+            uint8_t pl[16]; seq++; for (int i = 0; i < 16; i++) pl[i] = (uint8_t)(seq * 7 + i);
+            uint16_t tc = transport_code(key, ptype, pl, 16);
+            uint8_t pk[40]; int n = 0; pk[n++] = (uint8_t)((ptype << 2) | ROUTE_TRANSPORT_FLOOD);
+            memcpy(pk + n, &tc, 2); n += 2; pk[n++] = 0; pk[n++] = 0; pk[n++] = 1; pk[n++] = nb(4);
+            memcpy(pk + n, pl, 16); n += 16;
+            clearq(); rx_prof = prof; on_receive(pk, n, 0); rx_prof = 0;
+            for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+            int q = queued(); clearq(); return q; };
+        auto unscoped = [&](uint8_t ptype) {
+            uint8_t pl[16]; seq++; for (int i = 0; i < 16; i++) pl[i] = (uint8_t)(seq * 7 + i);
+            return region_gate(0, ptype, pl, 16) == NULL; };
+        CHECK(cli("region unknown") == "auto", "region unknown: defaults to auto");
+        CHECK(scoped("nowhere", PT_GRP_TXT, 0) == 1 && scoped("nowhere", PT_TXT_MSG, 0) == 1,
+              "auto, no named regions: unknown-scope channel / peer text forwarded");
+        CHECK(scoped("nowhere", PT_GRP_DATA, 0) == 0, "auto, radio: other unknown-scope types dropped");
+        CHECK(scoped("nowhere", PT_GRP_DATA, 1) == 1, "auto, radio2: every unknown-scope type forwarded");
+        cli("region put pnw");
+        CHECK(scoped("nowhere", PT_GRP_TXT, 0) == 0 && scoped("pnw", PT_GRP_DATA, 0) == 1,
+              "auto with a named region: unknown scopes dropped on radio, known ones forwarded");
+        CHECK(scoped("nowhere", PT_GRP_DATA, 1) == 1, "auto with a named region: radio2 still forwards unknown scopes");
+        CHECK(cli("region unknown allow") == "OK" && cli("region unknown") == "allow", "region unknown allow");
+        CHECK(scoped("nowhere", PT_GRP_TXT, 0) == 1 && scoped("nowhere", PT_GRP_DATA, 1) == 0, "allow: text only, on both radios");
+        cli("region unknown all");
+        CHECK(scoped("nowhere", PT_GRP_DATA, 0) == 1, "all: every type");
+        cli("region put closed"); cli("region denyf closed");
+        CHECK(scoped("closed", PT_GRP_TXT, 0) == 0, "a scope matching a flood-denied region is never let through");
+        uint8_t bh[16]; region_key_for("BlackHole86", bh);
+        CHECK(!memcmp(bh, blackhole_key, 16), "#BlackHole86 key is SHA-256 of the name");
+        cli("region put BlackHole86");
+        CHECK(scoped("BlackHole86", PT_GRP_TXT, 0) == 0, "#BlackHole86 is a sink, even when allowed and with unknown=all");
+        cli("region unknown deny");
+        CHECK(scoped("nowhere", PT_GRP_TXT, 1) == 0 && scoped("pnw", PT_GRP_TXT, 0) == 1, "deny: only known scopes");
+        CHECK(cli("region unknown maybe") == "Err - use auto, allow, deny or all" && cli("region unknown all x") == "Err - use auto, allow, deny or all",
+              "region unknown: bad mode refused");
+        cli("region unknown all"); cli("region save"); setup();
+        CHECK(cli("region unknown") == "all", "region unknown survives reboot (region save)");
+        xl_init(); login(a, "swordfish", ts_now++, false); clearq();
+        // wildcard
+        CHECK(cli("region denyf *") == "OK" && cli("region get *") == " * " && !unscoped(PT_GRP_TXT), "region denyf *: unscoped floods denied");
+        CHECK(cli("region denyf * except-text") == "OK" && cli("region get *") == " * except-text"
+              && unscoped(PT_GRP_TXT) && unscoped(PT_TXT_MSG) && !unscoped(PT_ADVERT) && !unscoped(PT_GRP_DATA), "except-text: unscoped text still forwarded");
+        CHECK(cli("region denyf * except-advert") == "OK" && cli("region get *") == " * except-advert"
+              && unscoped(PT_ADVERT) && !unscoped(PT_GRP_TXT), "except-advert replaces the previous selection");
+        CHECK(cli("region denyf * except-text except-advert") == "OK" && cli("region get *") == " * except-text except-advert"
+              && unscoped(PT_ADVERT) && unscoped(PT_GRP_TXT) && !unscoped(PT_GRP_DATA), "both exceptions");
+        CHECK(cli("region").find("*^ except-text except-advert\n") == 0, "region tree shows the wildcard exceptions");
+        CHECK(cli("region allowf * except-text") == "Err - use region denyf * [except-text] [except-advert]"
+              && cli("region denyf pnw except-text") == "Err - use region denyf * [except-text] [except-advert]"
+              && cli("region denyf * except-text except-text") == "Err - use region denyf * [except-text] [except-advert]",
+              "exceptions only on denyf *, once each");
+        CHECK(cli("region denyf *") == "OK" && cli("region get *") == " * ", "plain denyf * clears the exceptions");
+        CHECK(cli("region allowf *") == "OK" && cli("region get *") == " * F" && unscoped(PT_GRP_DATA), "allowf * restores");
+        cli("region unknown auto");
+        while (cfg.num_regions) { char b[40]; sprintf(b, "region remove %s", cfg.regions[cfg.num_regions - 1]); cli(b); }
+        cli("region save"); }
+    }
 
     // ── packets for other nodes are untouched
     { uint8_t pl[40]; pl[0] = own_pubkey[0] ^ 1; pl[1] = 5; memset(pl + 2, 0xAB, 18);

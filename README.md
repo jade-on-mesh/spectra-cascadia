@@ -65,6 +65,7 @@ room in the lower 62 KB for the server side of upstream `simple_repeater`:
 | `radio2`: a second LoRa profile (e.g. MediaMesh) on the same radio, `radio2.cross`, `tx.reply` | ✓ (1.18.0.3) |
 | `discovery.node.responses` / `discovery.region.responses` on/off (stop answering discovery or region queries) | ✓ (1.18.0.4) |
 | `set/get ro.password` (read-only login role, official MeshCore 1.19) | ✓ (1.18.0.3.2) |
+| `region unknown auto\|allow\|deny\|all`, `region denyf * except-text\|except-advert`, `#BlackHole86` sink scope, 45 s cold-start repeat hold | ✓ (1.19.0.1.1) |
 | `get/set prv.key`, `erase`, `log` over the air | refused: USB only |
 
 **Login is off until you set a password over USB:**
@@ -123,8 +124,11 @@ set radio2 off
 Packets are relayed on the profile they arrived on. `set radio2.cross on` copies them to the
 other profile as well (default `off` keeps the two networks apart). CLI replies to a logged-in
 admin go out on both profiles by default; `set tx.reply radio|radio2|auto|off` changes that
-(`both force` / `radio2 force` lets them use an `rx`-only radio2). Other replies (logins, ACKs,
-status, discovery) follow the same rules as relayed packets, as in Halo Keymind Cascade 1.18.0.2.
+(`both force` / `radio2 force` lets them use an `rx`-only radio2). A command that came in on `radio`
+is always answered on `radio` too, and one from an `rx`-only radio2 is answered on `radio` (Halo
+Keymind Cascade 1.19.0.1). Other replies (logins, ACKs, status, discovery) follow the same rules as
+relayed packets, as in Halo Keymind Cascade 1.18.0.2; a login heard on an `rx`-only radio2 that
+can't answer is left for a copy heard on `radio`.
 The node's own adverts stay on `radio` unless crossing is on. With a transmit-capable radio2,
 the periodic flood advert goes out on `radio` only and radio2 gets its own flood advert halfway
 between two of them (`set radio2.advert on|off`, default on; as Halo Keymind Cascade 1.18.0.3).
@@ -336,6 +340,8 @@ Replies come back as `  -> OK`, `  -> > value`, etc., like upstream.
 | `get role` | `repeater` |
 | `region` | List regions; `F` = flood allowed |
 | `region put` / `remove` / `allowf` / `denyf` / `get` `<name>` | `*` is the wildcard (un-scoped floods) |
+| `region denyf * [except-text] [except-advert]` | XL: deny un-scoped floods except text (`txt_msg`, `grp_txt`) and/or adverts |
+| `region unknown [auto\|allow\|deny\|all]` | XL: scoped floods matching no allowed region. `auto` (default): radio2 forwards them all; radio forwards text only, and only with no named regions. `allow`: text only; `all`: everything; `deny`: none. Kept with `region save`. Floods scoped to `#BlackHole86` are never forwarded |
 | `region default <name>\|<null>` | Scope for our own flood adverts (saved immediately) |
 | `region list allowed\|denied`, `region save` | Region edits are kept in RAM until `region save` |
 | `advert`, `advert.zerohop` | Send an advert now |

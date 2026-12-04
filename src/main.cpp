@@ -1,6 +1,6 @@
 /*
  * Spectra-Cascadia — Native MeshCore Repeater for STM32F103C8T6 + SX1262 (DX-LR30)
- * Version: 1.18.0.3.2 (Halo Keymind Cascade 1.18.0.3, on official MeshCore 1.18.0, + Spectra-Cascadia release 2; ports from official 1.19.0)
+ * Version: 1.19.0.1.1 (Halo Keymind Cascade 1.19.0.1, on official MeshCore 1.19.0, + Spectra-Cascadia release 1)
  *
  * Built with -DSPECTER_XL (the "XL" 128 KB build) it also accepts logins from the
  * normal MeshCore app: status, telemetry, neighbours and the full CLI over the air.
@@ -48,7 +48,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.18.0.3.2" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.1.1" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -184,6 +184,8 @@
 #define MAX_REGIONS  8
 #define REGION_NAME  20
 #define REGION_DENY_FLOOD 0x01
+#define REGION_EXCEPT_TEXT   0x04   // XL, wildcard only: region denyf * except-text
+#define REGION_EXCEPT_ADVERT 0x08   // XL, wildcard only: region denyf * except-advert
 
 struct Config {
     uint32_t magic;
@@ -298,7 +300,7 @@ struct ConfigPow {
     uint8_t  guest_on;                        // guest on/off
     uint8_t  disc_off;                        // DISC_*_OFF: discovery.node/region.responses off (0 = both on)
     uint8_t  r2_adv_off;                      // radio2.advert off (0 = on, the default)
-    uint8_t  pad;
+    uint8_t  unk_scope;                       // region unknown: UNK_* (0 = auto, the default)
     uint16_t empty_mv, full_mv;               // battery.empty / battery.full (0 % / 100 %)
     uint32_t check;
 };
@@ -621,6 +623,47 @@ static int region_match(uint16_t code0, uint8_t ptype, const uint8_t* payload, i
     }
     return -1;
 }
+
+#ifdef SPECTER_XL
+// Flood region policy, Halo Keymind Cascade 1.19.0.1 (RegionMap::findMatch /
+// allowsUnmatchedFlood, Packet::hasBlackHoleScope):
+//  - a denied wildcard can still let through text (except-text) and/or adverts (except-advert)
+//  - a flood scoped to #BlackHole86 is a sink: never forwarded, whatever the rules
+//  - "region unknown" decides scoped floods that match no flood-allowed region:
+//      auto  (default) radio2: every type; radio: text only, and only with no named regions
+//      allow           text only (grp_txt, txt_msg), even with named regions
+//      all             every type;  deny: none
+//    A flood whose scope matches a flood-denied region is never let through this way.
+enum { UNK_AUTO, UNK_ALLOW, UNK_DENY, UNK_ALL };
+static const char* const unk_names[4] = { "auto", "allow", "deny", "all" };
+static const uint8_t blackhole_key[16] = { 0xe2, 0x8d, 0x50, 0x05, 0x15, 0x21, 0x8e, 0xa6,
+                                           0xf3, 0xdd, 0xbe, 0x51, 0x87, 0xeb, 0x63, 0xd0 };   // SHA-256("#BlackHole86")
+static uint8_t rx_prof = 0;                    // profile the packet being handled arrived on (radio2)
+static bool is_text(uint8_t t) { return t == PT_TXT_MSG || t == PT_GRP_TXT; }
+static const char* region_gate(uint16_t code0, uint8_t ptype, const uint8_t* payload, int plen) {
+    if (!code0) {                                   // un-scoped (or transport code 0)
+        uint8_t f = cfg.wildcard_flags;
+        if (!(f & REGION_DENY_FLOOD) || ((f & REGION_EXCEPT_TEXT) && is_text(ptype))
+            || ((f & REGION_EXCEPT_ADVERT) && ptype == PT_ADVERT)) return NULL;
+        return "unscoped denied";
+    }
+    if (transport_code(blackhole_key, ptype, payload, plen) == code0) return "sink scope";
+    if (region_match(code0, ptype, payload, plen) >= 0) return NULL;
+    uint8_t m = bp.unk_scope & 3;
+    bool ok = code0 != 0xFFFF && (m == UNK_ALL || (m == UNK_ALLOW && is_text(ptype))
+              || (m == UNK_AUTO && (rx_prof == 1 || (!cfg.num_regions && is_text(ptype)))));
+    for (int i = 0; ok && i < cfg.num_regions; i++)
+        if ((cfg.region_flags[i] & REGION_DENY_FLOOD) && cfg.regions[i][0] != '$'
+            && transport_code(region_keys[i], ptype, payload, plen) == code0) ok = false;
+    return ok ? NULL : "region";
+}
+static const char* flood_flag(uint8_t f, bool wild) {    // RegionEntry::floodFlag
+    if (!(f & REGION_DENY_FLOOD)) return "F";
+    if (wild && (f & REGION_EXCEPT_ADVERT)) return (f & REGION_EXCEPT_TEXT) ? "except-text except-advert" : "except-advert";
+    if (wild && (f & REGION_EXCEPT_TEXT)) return "except-text";
+    return "";
+}
+#endif
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Clock — monotonic across reboots, learns forward from verified adverts
@@ -985,7 +1028,6 @@ static bool rx_active(uint32_t irq) {
 //    P_fast = (L_slow + 2·switch) / T_fast + 16, rounded up to 8, 32…512.
 // ═════════════════════════════════════════════════════════════════════════════
 static uint8_t  cur_prof = 0;                  // profile the radio is tuned to
-static uint8_t  rx_prof = 0;                   // profile the packet being handled arrived on
 static uint16_t pre_eff[2], pre_need[2];       // preambles in use / uncapped recommendation
 static uint32_t sym_us[2], visit_us[2], visit_start_us = 0;
 static uint32_t sw_count = 0, sw_fail = 0, sw_max_us = 0, sw_max_ok_us = 0;
@@ -1188,7 +1230,13 @@ static uint8_t tx_mask(void) {
     if (q_mode == Q_FWD) return q_rx_mask();
     if (q_mode == Q_REPLY) {
         bool p1 = r2.mode == R2_RXTX || r2.reply_force;
-        switch (r2.reply) {
+        // RadioProfiles::adminReplyTxPolicy (Halo Keymind Cascade 1.19.0.1): a command that
+        // came in on radio is always answered on radio; one from an rx-only radio2 is
+        // answered on radio unless tx.reply is both/off or forced.
+        uint8_t r = r2.reply;
+        if (rx_prof == 0) { if (r == REPLY_OFF) r = REPLY_RADIO; else if (r == REPLY_RADIO2) r = REPLY_BOTH; }
+        else if (!p1 && (r == REPLY_AUTO || r == REPLY_RADIO2)) r = REPLY_RADIO;
+        switch (r) {
             case REPLY_BOTH:   return 1 | (p1 ? 2 : 0);
             case REPLY_RADIO:  return 1;
             case REPLY_RADIO2: return p1 ? 2 : 0;
@@ -1292,16 +1340,24 @@ static uint32_t stat_retry = 0, stat_echo = 0;
 // repeat.battery / flood.battery (Halo Keymind Cascade 1.18.0.1): below the set
 // battery percentage, stop forwarding (all, or floods only). Our own packets and
 // replies still go out. Re-evaluated every 30 s and when a setting changes.
+// Cold-start hold (Halo Keymind Cascade 1.19.0.1, Mesh::canForwardPacket): after a
+// power-on or brownout reset, forward nothing for the first 45 s, so a node on a
+// marginal supply doesn't brown out again on its first relays. Own traffic still goes out.
 #ifdef SPECTER_XL
-static bool bf_rep_paused = false, bf_fl_paused = false;
+#define REPEAT_STARTUP_MS 45000UL
+static bool bf_rep_paused = false, bf_fl_paused = false, cold_hold = false;
 static uint32_t stat_bf_drop = 0;
-static bool fwd_paused(bool flood) {
-    bool p = bf_rep_paused || (flood && bf_fl_paused);
-    if (p) stat_bf_drop++;
-    return p;
+static const char* fwd_paused(bool flood) {
+    if (cold_hold) {
+        if (millis() < REPEAT_STARTUP_MS) return "cold start";
+        cold_hold = false;
+    }
+    if (!(bf_rep_paused || (flood && bf_fl_paused))) return NULL;
+    stat_bf_drop++;
+    return "battery";
 }
 #else
-static inline bool fwd_paused(bool) { return false; }
+static inline const char* fwd_paused(bool) { return NULL; }
 #endif
 
 static uint32_t rt_wait(const RetrySlot& r) {
@@ -1348,14 +1404,34 @@ static void rt_create(const uint8_t h[8], int qslot, bool direct, uint8_t hops, 
     txq[qslot].rslot = i;
 }
 
+#ifdef SPECTER_XL
+// ACKs can come back along different return routes (Halo Keymind Cascade 1.19.0.1,
+// Mesh::cancelDirectRetryOnEcho): only the next hop's copy — our path minus its own
+// hash, same hash size — confirms our relay, and only once we have actually sent it.
+static bool ack_echo_ok(const RetrySlot& r, uint8_t plb, const uint8_t* path) {
+    uint8_t t = (r.buf[0] >> 2) & 0x0F;
+    if (t != PT_ACK && t != PT_MULTIPART) return true;
+    if (!r.armed && !r.attempt) return false;
+    int o = (r.buf[0] & 3) == ROUTE_TRANSPORT_DIRECT ? 5 : 1;
+    uint8_t rl = r.buf[o], hs = (rl >> 6) + 1;
+    if ((plb >> 6) != (rl >> 6) || (plb & 0x3F) + 1 != (rl & 0x3F)) return false;
+    return !memcmp(path, r.buf + o + 1 + hs, (plb & 0x3F) * hs);
+}
+#endif
+
 // Called for every duplicate we hear. Returns true if it cancelled a retry.
-static bool rt_echo(const uint8_t h[8], bool direct, uint8_t hops) {
+static bool rt_echo(const uint8_t h[8], bool direct, uint8_t hops, uint8_t plb, const uint8_t* path) {
     for (int i = 0; i < RT_SLOTS; i++) {
         if (!rt[i].used || memcmp(rt[i].hash, h, 8)) continue;
 #ifdef SPECTER_XL
         if (rt[i].prof != rx_prof) continue;          // an echo on one profile says nothing about the other
 #endif
         bool ok = rt[i].direct ? (direct && hops < rt[i].hops) : (!direct && hops > rt[i].hops);
+#ifdef SPECTER_XL
+        if (ok && rt[i].direct) ok = ack_echo_ok(rt[i], plb, path);
+#else
+        (void)plb; (void)path;
+#endif
         if (!ok) return false;
         rt_free(i);
         stat_echo++;
@@ -1563,9 +1639,16 @@ static bool rt_any(void) { for (int i = 0; i < RT_SLOTS; i++) if (rt[i].used) re
 
 // SNR floor per spreading factor (dB×4): SF7 -7.5 … SF12 -20
 static int snr_floor4(void) { return -30 - ((int)cfg.sf - 7) * 10; }
+// direct.retry.heard floor (RadioProfiles::estimatedMinSnrX4). XL: for the SF of the
+// profile the packet arrived on (Halo Keymind Cascade 1.19.0.1).
+#ifdef SPECTER_XL
+static int retry_floor4(void) { return 40 - 10 * (int)prof_sf(rx_prof); }
+#else
+#define retry_floor4 snr_floor4
+#endif
 
 #ifdef SPECTER_XL
-static bool xl_handle_for_us(const Pkt& p, int8_t snr4, int scope);
+static int xl_handle_for_us(const Pkt& p, int8_t snr4, int scope);   // 0 not ours, 1 handled, 2 deferred
 static void xl_note_neighbour(const uint8_t* pub, int8_t snr4);
 static uint32_t stat_for_us = 0;
 static bool xl_type(uint8_t t) { return t == PT_REQ || t == PT_TXT_MSG || t == PT_ANON_REQ || t == PT_PATH; }
@@ -1642,12 +1725,18 @@ static const char* handle_direct(const Pkt& p, int8_t snr4) {
         if (p.path_len >= MAX_PATH_SIZE || p.payload_len < 9) return "trace bad";
         uint8_t path_sz = p.payload[8] & 0x03;
         int     tlen    = p.payload_len - 9;
+#ifdef SPECTER_XL
+        // TRACE layout (Halo Keymind Cascade 1.19.0.1, getTraceLayout): whole route
+        // hashes, at most 63 hops, and no more SNR readings than hops.
+        int hops = tlen >> path_sz;
+        if ((tlen & ((1 << path_sz) - 1)) || hops > 63 || p.path_len > hops) return "trace bad";
+#endif
         int     offset  = (int)p.path_len << path_sz;
         if (offset >= tlen) return "trace end";
         if (offset + (1 << path_sz) > tlen) return "trace bad";
         if (!is_own_hash(p.payload + 9 + offset, 1 << path_sz)) return "trace not ours";
         if (!cfg.repeat) return "repeat off";
-        if (fwd_paused(false)) return "battery";
+        if (const char* w = fwd_paused(false)) return w;
         packet_hash(h, p.ptype, p.path_len, p.payload, p.payload_len);
         if (was_seen(h)) return "dedup";
         mark_seen(h);
@@ -1678,7 +1767,8 @@ static const char* handle_direct(const Pkt& p, int8_t snr4) {
         else if (xl_type(p.ptype)) {                   // addressed to us (last hop removed)
             packet_hash(h, p.ptype, p.path_len, p.payload, p.payload_len);
             if (was_seen(h)) return "dedup";
-            bool mine = xl_handle_for_us(p, snr4, -1);
+            int mine = xl_handle_for_us(p, snr4, -1);
+            if (mine == 2) return "deferred";
             if (mine) { mark_seen(h); stat_for_us++; return "for us"; }
         }
 #endif
@@ -1688,12 +1778,12 @@ static const char* handle_direct(const Pkt& p, int8_t snr4) {
         if (rt_any()) {                                // is this the next hop forwarding our packet?
             if (p.ptype == PT_MULTIPART && p.payload_len >= 5) packet_hash(h, PT_ACK, 0, p.payload + 1, p.payload_len - 1);
             else packet_hash(h, p.ptype, p.path_len, p.payload, p.payload_len);
-            if (rt_echo(h, true, p.hash_count)) return "echo";
+            if (rt_echo(h, true, p.hash_count, p.path_len, p.path)) return "echo";
         }
         return "not next hop";
     }
     if (!cfg.repeat) return "repeat off";
-    if (fwd_paused(false)) return "battery";
+    if (const char* w = fwd_paused(false)) return w;
 
     uint8_t new_path_len  = (p.path_len & 0xC0) | ((p.hash_count - 1) & 0x3F);
     const uint8_t* rest   = p.path + p.hash_size;
@@ -1718,9 +1808,10 @@ static const char* handle_direct(const Pkt& p, int8_t snr4) {
     // routed-direct adverts: only the intended next hop checks the signature (Mesh::onRecvPacket)
 #ifdef SPECTER_XL
     if (p.ptype == PT_ADVERT && !advert_verify(pl, plen, 0xFF)) return "advert sig";
-#endif
-    mark_seen(h);
-#ifdef SPECTER_XL
+    // An ACK is marked seen only once a copy is queued, so a resend from the previous
+    // hop gets another chance when our queue was full (Halo Keymind Cascade 1.19.0.1).
+    bool ack_queued = false;
+    if (header != hdr_ack) mark_seen(h);
     // multi.acks (Mesh::routeDirectRecvAcks): send N extra copies as multipart ACKs
     // 300 ms apart from the retransmit delay, counting down, then the plain ACK last.
     if (header == hdr_ack && app.multi_acks && plen <= 16) {
@@ -1729,19 +1820,24 @@ static const char* handle_direct(const Pkt& p, int8_t snr4) {
             mp[0] = (uint8_t)((extra << 4) | PT_ACK);
             memcpy(mp + 1, pl, plen);
             int m = build(out_buf, (PT_MULTIPART << 2) | ROUTE_DIRECT, p.tc, new_path_len, rest, rest_bytes, mp, plen + 1);
-            if (m > 0) { txq_push(out_buf, m, pri, delay); delay += 300; }
+            if (m > 0 && txq_push(out_buf, m, pri, delay) >= 0) { ack_queued = true; delay += 300; }
         }
     }
+#else
+    mark_seen(h);
 #endif
     int n = build(out_buf, header, p.tc, new_path_len, rest, rest_bytes, pl, plen);
     if (n < 0) return "too big";
     int q = txq_push(out_buf, n, pri, delay);
+#ifdef SPECTER_XL
+    if (header == hdr_ack && (ack_queued || q >= 0)) mark_seen(h);
+#endif
 
     // Direct retry: only when the next hop will forward again (so we can hear the
     // echo) and, with direct.retry.heard, when we have recently heard it well enough.
     if (p.hash_count > 1 && ext.d_count) {
         int snr = rr_snr4(rest, p.hash_size);
-        bool ok = !ext.d_heard || (snr != -128 && snr >= snr_floor4() + ext.d_margin * 4);
+        bool ok = !ext.d_heard || (snr != -128 && snr >= retry_floor4() + ext.d_margin * 4);
         uint8_t cr0 = cfg.cr;
         if (ext.d_cr && snr != -128) { if (snr <= 10) cr0 = 8; else if (snr < 30) cr0 = 7; }
         if (cr0 < cfg.cr) cr0 = cfg.cr;
@@ -1880,12 +1976,10 @@ static const char* handle_ota_flood(const Pkt& p) {
     if (!tr_active) return "ota (no tempradio)";                  // invisible outside the window
     if (p.payload_len < 1) return "ota short";
     if (!cfg.repeat) return "repeat off";
-    if (fwd_paused(true)) return "battery";
+    if (const char* w = fwd_paused(true)) return w;
     if (p.hash_count >= cfg.flood_max) return "flood.max";
     if (!p.tc[0] && p.hash_count >= cfg.flood_max_unscoped) return "flood.max.unscoped";   // tc 0 = un-scoped
-    if (p.tc[0]) {
-        if (region_match(p.tc[0], p.ptype, p.payload, p.payload_len) < 0) return "region";
-    } else if (cfg.wildcard_flags & REGION_DENY_FLOOD) return "unscoped denied";
+    if (const char* w = region_gate(p.tc[0], p.ptype, p.payload, p.payload_len)) return w;
     for (int k = 0; k < p.hash_count; k++) if (is_own_hash(p.path + k * p.hash_size, p.hash_size)) return "loop";
     int pbytes = p.hash_count * p.hash_size;
     if (pbytes + p.hash_size > MAX_PATH_SIZE) return "path full";
@@ -1937,30 +2031,35 @@ static const char* handle_flood(const Pkt& p, int8_t snr4) {
         if (more.rxdelay_x10 && better_copy(p, snr4)) return "better copy";
 #endif
         if (p.ptype == PT_ADVERT) ag_echo(h, p.hash_count);
-        return rt_echo(h, false, p.hash_count) ? "echo" : "dedup";
+        return rt_echo(h, false, p.hash_count, 0, NULL) ? "echo" : "dedup";
     }
 #ifdef SPECTER_XL
     if (xl_type(p.ptype) && p.payload_len > 2 && p.payload[0] == own_pubkey[0]) {
         int scope = -1;
         if (p.tc[0])
             scope = region_match(p.tc[0], p.ptype, p.payload, p.payload_len);
-        bool mine = xl_handle_for_us(p, snr4, scope);
+        int mine = xl_handle_for_us(p, snr4, scope);
+        if (mine == 2) return "deferred";
         if (mine) { mark_seen(h); stat_for_us++; return "for us"; }
     }
 #endif
     if (!cfg.repeat) return "repeat off";
-    if (fwd_paused(true)) return "battery";
+    if (const char* w = fwd_paused(true)) return w;
     if (p.hash_count >= cfg.flood_max) return "flood.max";
     // Transport code 0 counts as un-scoped (RegionMap::findMatch, isFloodHopLimitExceeded):
     // un-scoped hop limit and the wildcard's flood policy apply.
     if (!p.tc[0] && p.hash_count >= cfg.flood_max_unscoped) return "flood.max.unscoped";
     if (p.ptype == PT_ADVERT && p.hash_count >= cfg.flood_max_advert) return "flood.max.advert";
 
+#ifdef SPECTER_XL
+    if (const char* w = region_gate(p.tc[0], p.ptype, p.payload, p.payload_len)) return w;
+#else
     if (p.tc[0]) {
         if (region_match(p.tc[0], p.ptype, p.payload, p.payload_len) < 0) return "region";
     } else if (cfg.wildcard_flags & REGION_DENY_FLOOD) {
         return "unscoped denied";
     }
+#endif
 
     if (cfg.loop_detect) {
         static const uint8_t max_loop[4][4] = { {0}, {0,4,2,1}, {0,2,1,1}, {0,1,1,1} };
@@ -2176,7 +2275,12 @@ static void reset_reason_capture(bool cutoff_wake) {
     wdt_resets = bkp_get(3);
     if (c & (1UL << 27)) wdt_resets = 0;           // PORRSTF: backup domain may hold junk
     if (cutoff_wake)                reset_why = "low-battery standby";
-    else if (c & (1UL << 27))       reset_why = "power-on / brownout";
+    else if (c & (1UL << 27)) {
+        reset_why = "power-on / brownout";
+#ifdef SPECTER_XL
+        cold_hold = true;                          // REPEAT_STARTUP_MS hold (not after a standby wake)
+#endif
+    }
     else if (c & (1UL << 29))       { reset_why = "watchdog"; wdt_resets++; }
     else if (c & (1UL << 31))       reset_why = "low-power";
     else if (mark == BKP_REBOOT_MARK) reset_why = "reboot command";
@@ -2284,6 +2388,7 @@ static void bf_update(uint32_t mv) {
     bool r = bf_eval(bf_rep_paused, bp.rep_on, bp.rep_pct), f = bf_eval(bf_fl_paused, bp.fl_on, bp.fl_pct);
     if (r != bf_rep_paused || f != bf_fl_paused) LOGLN(r || f ? "battery: forwarding paused" : "battery: forwarding resumed");
     bf_rep_paused = r; bf_fl_paused = f;
+    if (millis() >= REPEAT_STARTUP_MS) cold_hold = false;   // once, even on a quiet mesh (millis wrap)
 }
 #endif
 
@@ -2471,8 +2576,13 @@ static void region_tree(char*& p, int idx, int depth, const char* end) {   // pr
     if (p + REGION_NAME + 12 > end) return;
     for (int k = 0; k < depth; k++) *p++ = ' ';
     uint8_t f = idx < 0 ? cfg.wildcard_flags : cfg.region_flags[idx];
+#ifdef SPECTER_XL
+    const char* fl = flood_flag(f, idx < 0);
+    p += sprintf(p, "%s%s%s%s\n", idx < 0 ? "*" : cfg.regions[idx], ext.pad == (uint8_t)(idx + 1) ? "^" : "", *fl ? " " : "", fl);
+#else
     p += sprintf(p, "%s%s%s\n", idx < 0 ? "*" : cfg.regions[idx], ext.pad == (uint8_t)(idx + 1) ? "^" : "",
                  (f & REGION_DENY_FLOOD) ? "" : " F");
+#endif
     for (int i = 0; i < cfg.num_regions; i++) if (RF_PARENT(i) == idx) region_tree(p, i, depth + 1, end);
 }
 static void region_export(char* reply) {
@@ -2604,13 +2714,41 @@ XL_HI static void handle_region(const char* args, char* reply) {
         else if (cfg.default_region != 0xFF && cfg.default_region > idx) cfg.default_region--;
         if (ext.pad == idx + 1) ext.pad = 0; else if (ext.pad > idx + 1) ext.pad--;
         strcpy(reply, "OK");
+#ifdef SPECTER_XL
+    } else if (!strcmp(a1, "unknown")) {             // region unknown [auto|allow|deny|all]
+        if (!a2[0]) { strcpy(reply, unk_names[bp.unk_scope & 3]); return; }
+        for (int i = 0; i < 4 && !a3[0]; i++)
+            if (!strcmp(a2, unk_names[i])) { bp.unk_scope = i; strcpy(reply, "OK"); return; }
+        strcpy(reply, "Err - use auto, allow, deny or all");
+    } else if ((!strcmp(a1, "allowf") || !strcmp(a1, "denyf")) && a2[0]) {
+        // region denyf * [except-text] [except-advert]
+        uint8_t ex = 0;
+        const char* q = rest;
+        char w[16];
+        while (*(q = skip_ws(q))) {
+            q = next_token(q, w, sizeof(w));
+            uint8_t bit = !strcmp(w, "except-text") ? REGION_EXCEPT_TEXT : !strcmp(w, "except-advert") ? REGION_EXCEPT_ADVERT : 0;
+            if (a1[0] == 'a' || idx != -2 || !bit || (ex & bit)) { strcpy(reply, "Err - use region denyf * [except-text] [except-advert]"); return; }
+            ex |= bit;
+        }
+        uint8_t* f = idx == -2 ? &cfg.wildcard_flags : (idx >= 0 ? &cfg.region_flags[idx] : NULL);
+        if (!f) { strcpy(reply, "Err - unknown region"); return; }
+        if (idx == -2) *f &= ~(REGION_EXCEPT_TEXT | REGION_EXCEPT_ADVERT);
+        if (a1[0] == 'a') *f &= ~REGION_DENY_FLOOD; else *f |= REGION_DENY_FLOOD | ex;
+        strcpy(reply, "OK");
+#else
     } else if ((!strcmp(a1, "allowf") || !strcmp(a1, "denyf")) && a2[0]) {
         uint8_t* f = idx == -2 ? &cfg.wildcard_flags : (idx >= 0 ? &cfg.region_flags[idx] : NULL);
         if (!f) { strcpy(reply, "Err - unknown region"); return; }
         if (a1[0] == 'a') *f &= ~REGION_DENY_FLOOD; else *f |= REGION_DENY_FLOOD;
         strcpy(reply, "OK");
+#endif
     } else if (!strcmp(a1, "get") && a2[0]) {
+#ifdef SPECTER_XL
+        if (idx == -2) sprintf(reply, " * %s", flood_flag(cfg.wildcard_flags, true));
+#else
         if (idx == -2) sprintf(reply, " * %s", (cfg.wildcard_flags & REGION_DENY_FLOOD) ? "" : "F");
+#endif
         else if (idx < 0) strcpy(reply, "Err - unknown region");
         else if (RF_PARENT(idx) >= 0) sprintf(reply, " %s (%s) %s", cfg.regions[idx], cfg.regions[RF_PARENT(idx)], (cfg.region_flags[idx] & REGION_DENY_FLOOD) ? "" : "F");
         else sprintf(reply, " %s %s", cfg.regions[idx], (cfg.region_flags[idx] & REGION_DENY_FLOOD) ? "" : "F");
@@ -3606,7 +3744,7 @@ void setup(void) {
     regions_rekey();
     if (ext.bat_pin) pinMode(ext.bat_pin == 1 ? PB0 : PB1, INPUT_ANALOG);
 #ifdef SPECTER_XL
-    bf_rep_paused = bf_fl_paused = false;
+    bf_rep_paused = bf_fl_paused = cold_hold = false;
     bf_update(battery_mv());
 #endif
 

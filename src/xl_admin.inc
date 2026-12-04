@@ -585,8 +585,9 @@ static int xl_anon_query(uint8_t type, uint32_t ts, const uint8_t* data) {
 }
 
 // ── entry point: a packet whose dest hash is ours ───────────────────────────
-// Returns true if it was for us (decrypted), so the caller must not forward it.
-XL_HI static bool xl_handle_for_us(const Pkt& p, int8_t snr4, int scope) {
+// Returns 1 if it was for us (decrypted), so the caller must not forward it; 2 if it
+// was for us but left unhandled and unseen, for a copy on the other profile.
+XL_HI static int xl_handle_for_us(const Pkt& p, int8_t snr4, int scope) {
     (void)snr4;
     if (p.payload_len < 4 || p.payload[0] != own_pubkey[0]) return false;
     bool flood = p.route == ROUTE_FLOOD || p.route == ROUTE_TRANSPORT_FLOOD;
@@ -605,6 +606,10 @@ XL_HI static bool xl_handle_for_us(const Pkt& p, int8_t snr4, int scope) {
         int rl = 0;
         XlClient* c = NULL;
         if (data[4] == 0 || data[4] >= ' ') {
+            // A login heard on an rx-only radio2 that can't answer (no crossing) is left
+            // for a copy on radio, untouched: no replay floor, not marked seen
+            // (deferLocalAnonRequest, Halo Keymind Cascade 1.19.0.1).
+            if (rx_prof == 1 && !q_rx_mask()) { LOGLN("  login: deferred (radio2 can't reply)"); return 2; }
             rl = xl_login(&c, sender, secret, ts, (const char*)data + 4, flood);
         } else if (!flood) {
             // {type}{reply path len}{reply path}: answer along the supplied path
@@ -691,7 +696,7 @@ XL_HI static bool xl_handle_for_us(const Pkt& p, int8_t snr4, int scope) {
         if (tl > 160) tl = 160;
         if (tl > 0) {
             uint32_t t = now_unique();
-            if (t == ts) t++;
+            if (t == ts) t = now_unique();             // reserve it too: the next reply can't reuse it
             memcpy(temp, &t, 4);
             temp[4] = TXT_TYPE_CLI_DATA << 2;
             xl_echo_note(temp, 5 + tl);

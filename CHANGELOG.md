@@ -3,11 +3,75 @@
 All notable changes to Spectra-Cascadia (formerly SPECTER) firmware are documented here.
 
 Version numbers follow the Halo Keymind Cascade release this one tracks (the
-first four numbers, currently 1.18.0.3; its first three are the official
-MeshCore release, 1.18.0), plus a fifth number for our own releases on that
+first four numbers, currently 1.19.0.1; its first three are the official
+MeshCore release, 1.19.0), plus a fifth number for our own releases on that
 base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
+
+## [1.19.0.1.1] - 2026-12-04
+
+Rolls in the repeater-relevant changes from Halo Keymind Cascade **1.19.0.1** (preview
+`keymind-cascade-v1.19.0.1-rak4631-preview3`), which is official MeshCore 1.19.0 (already ported in 1.18.0.3.2) plus
+Keymind's own work. **Auto-ported by the upstream-sync task and not yet tested on hardware.** Everything here is XL
+only: the standard (62 KB) build has 12 bytes left and none of it is a security or wire-compatibility fix. The
+standard image is unchanged apart from the version.
+
+### Changed (XL)
+- Scoped floods that match no flood-allowed region: new `region unknown auto|allow|deny|all` (default `auto`, kept
+  with `region save`). `auto`: a flood heard on radio2 is forwarded whatever its type; on `radio` only channel and peer
+  text (`grp_txt`, `txt_msg`), and only while no named regions are set up (the default). `allow`: text only on both;
+  `all`: every type; `deny`: none (the old behaviour). A scope that matches a flood-denied region is never let through.
+  Both transport codes are kept. **This forwards more than before on a repeater with no named regions**: run
+  `region unknown deny` and `region save` for the old behaviour
+- Floods scoped to `#BlackHole86` are never forwarded, whatever the region rules (a sink scope)
+- `region denyf * except-text`, `except-advert` or both: the wildcard can deny un-scoped floods but still let text
+  and/or adverts through. `region get *` and the region list show the selection; `region denyf *` / `allowf *` clear it
+- For 45 s after a power-on or brownout reset nothing is forwarded (own adverts and replies still go out), so a
+  node on a marginal supply doesn't brown out again on its first relays. Not after a watchdog, reboot or low-battery wake
+- Admin CLI replies (`tx.reply`): a command that came in on `radio` is always answered on `radio` (`off` → radio,
+  `radio2` → both); one from an `rx`-only radio2 is answered on `radio` with `auto` or `radio2` (unless `force`)
+- A login heard on an `rx`-only radio2 that can't answer it (no crossing) is left alone, not answered, not marked
+  seen and without touching the replay check, so the same login heard on `radio` is answered there
+- A relayed direct ACK is marked seen only once a copy is queued: with a full queue, the previous hop's resend
+  gets through instead of being dropped as a duplicate
+- A direct ACK retry is cancelled only by the next hop's own copy (our path minus its hash, same hash size), and
+  only after our copy went out. The same ACK coming back along another return route no longer cancels it
+- TRACE packets whose route isn't whole hashes, has more than 63 hops, or carries more SNR readings than hops are dropped
+- `direct.retry.heard` uses the SNR floor of the spreading factor of the profile the packet arrived on (radio2)
+- A remote CLI reply sent in the same second as its command takes a fresh reserved timestamp, so the next reply
+  can't reuse it (same wire hash)
+
+### Upstream sync
+Range reviewed: mikecarper/MeshCore `keymindCascade` 6a6078b0 → f35d9e19 (Halo Keymind Cascade 1.18.0.3 preview 1 →
+1.19.0.1 preview 3, tag `keymind-cascade-v1.19.0.1-rak4631-preview3`), repeater-relevant files, net of commits already
+in official MeshCore 1.19.0. No new official MeshCore release (still `repeater-v1.19.0`).
+
+Ported (XL):
+- [Forward unknown flood scopes with an empty region map and stop BlackHole86 at ingress](https://github.com/mikecarper/MeshCore/commit/21d9a0bdf320d6172bf2b3ba3f3219d7411e7dfc), [Limit unknown-scope forwarding to group and peer text floods](https://github.com/mikecarper/MeshCore/commit/98454037302443eaf7acd17040da353a2c6143cd), [Allow all unknown-scope flood types received on radio2 by default](https://github.com/mikecarper/MeshCore/commit/d54ba6420536b22616465bdf43035b080411b515), [Add an opt-in all-types mode for unknown flood scopes](https://github.com/mikecarper/MeshCore/commit/a67a14ba276bc62127fbf781705744902a9b54e3) (`region unknown`, exact names and replies)
+- [Add an opt-in text exception to the unscoped wildcard flood deny](https://github.com/mikecarper/MeshCore/commit/17450b16cf69c11cdc6c63a83ad80a9599b72a44) and the wildcard-advert part of [Configure unscoped flood hops by payload and allow wildcard adverts](https://github.com/mikecarper/MeshCore/commit/6652b853b0b462849f704b3e3b1da03030c2847e)
+- [Apply the cold-start repeat delay across MeshCore radio families](https://github.com/mikecarper/MeshCore/commit/e2e7734c9872d89e1a2b7ef2dc4a23bd207187f5) ([45 s](https://github.com/mikecarper/MeshCore/commit/8d2e4939b35c700010f0dbc2566e2234fca96859))
+- [Keep primary admin CLI replies reachable](https://github.com/mikecarper/MeshCore/commit/791f78a460816f209179252d8fc968f57751eb82), [Reply on primary for admin commands on RX-only Radio2](https://github.com/mikecarper/MeshCore/commit/e1a219bf4925552916c5a492ba813cd131b6cc14)
+- [Keep usable repeater admin replies across radio profiles and retries](https://github.com/mikecarper/MeshCore/commit/891c15534fd771e5bee93c6b218bfc319f5d6707): the deferred login on an isolated rx-only radio2 and the reserved CLI reply timestamp
+- [Fix direct ACK forwarding and retry recovery](https://github.com/mikecarper/MeshCore/commit/9d2dbf547e594e6e2e96ac147fac3f94b3ec9920): ACK marked seen only once queued, exact next-hop ACK echo
+- [Validate TRACE layouts and match retry SNR history](https://github.com/mikecarper/MeshCore/commit/5b6eca982b6a887f0dba422347e440b54ed4c246): the layout check (we don't retry TRACE, so the SNR-prefix part doesn't apply)
+- [Keep MediaMesh airtime waits and link decisions profile-aware](https://github.com/mikecarper/MeshCore/commit/8f86587c63d0a9b4689fa482fc3b0e00c6a23760): the per-profile retry SNR floor (our airtime budget already waits per queued packet)
+
+Already have / not applicable:
+- [Honor forced flood return paths for direct repeater logins](https://github.com/mikecarper/MeshCore/commit/f35d9e196845888679eae95e5042c03f2784c1e0): we have no `set outpath flood`; a direct login already replies along a known path or floods
+- [Time neighbor discovery replies on the request's radio profile](https://github.com/mikecarper/MeshCore/commit/8eaa1c4e02df356be4d8d66d98c4c60fa47b0220): our `discover.neighbors` keeps a fixed 60 s window
+- [Battery Controlled Forwarding](https://github.com/mikecarper/MeshCore/commit/2e6e4558523c83d84896f3ce654893b98b132f25): `repeat.battery` / `flood.battery` since 1.18.0.2
+- Official 1.19.0 changes merged into Keymind Cascade: ported in 1.18.0.3.2 (we keep official's password replies, e.g. `Error, must differ from guest and ro passwords`)
+
+Declined:
+- Per-type un-scoped hop limits `flood.max.unscoped.<type>` ([6652b853](https://github.com/mikecarper/MeshCore/commit/6652b853b0b462849f704b3e3b1da03030c2847e)): a tuning knob, not wire- or app-visible, and it needs a new 17-byte settings record; `flood.max.unscoped` still applies to all types
+- Answering repeated read-only admin queries on the other profile when `tx.reply off` silences radio2 ([891c1553](https://github.com/mikecarper/MeshCore/commit/891c15534fd771e5bee93c6b218bfc319f5d6707)): `off` is the operator's choice; and the duplicate-text ACK replay ([9d2dbf54](https://github.com/mikecarper/MeshCore/commit/9d2dbf547e594e6e2e96ac147fac3f94b3ec9920)): companion / room server
+- [Restore primary radio after failed Radio2 returns](https://github.com/mikecarper/MeshCore/commit/ecf3568adbc758afa37fbfaa9e885c0ae5ff3f83) and its packet-pool reserve: our profile switch already restores the previous tuple on failure and retries on the next visit; the TX queue evicts by priority instead of a shared pool
+- [Enforce telemetry access](https://github.com/mikecarper/MeshCore/commit/2ca45d2df9ffd55e5f5a8bc353d17073a896aa2c) and [read-only telemetry queries](https://github.com/mikecarper/MeshCore/commit/9f1f6ac3b0127a65dc9a69f5c188620cfc1db41f): we have no `telemetry.access` or telemetry history CLI
+- [Packet Filter v2.2](https://github.com/mikecarper/MeshCore/commit/2639ce04576ddc7534dac1b5678ca04a2a2ad659) (flood filter engine, as before), [GFSK OTA](https://github.com/mikecarper/MeshCore/commit/245ccb8786c23d7232d186d03761de87961187d7) and other OTA install/transport work, RX power saving / CAD / [TCXO](https://github.com/mikecarper/MeshCore/commit/4a19cba55a9032511992fa78e2c64bb7bdecc711) driver changes for other boards, [advert verification while scanning](https://github.com/mikecarper/MeshCore/commit/e536a9179b044146b2a6d9c0bd033e3bd47a6f73) (ESP32/nRF52), LR11xx/LR2021/SX1276, MQTT/Observer, Wi-Fi/ESP-NOW, GPS modes, displays, USB lock, idle polling: out of scope
+
+Size: standard image 63,476 bytes (12 left; EU 63,484, 4 left), unchanged. XL lower 62 KB 51.0 KB used (+0.9 KB),
+static RAM 14,316 bytes (unchanged).
 
 ## [1.18.0.3.2] - 2026-12-03
 
