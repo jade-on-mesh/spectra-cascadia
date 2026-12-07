@@ -7,8 +7,8 @@
   "keymind": {
     "repo": "mikecarper/MeshCore",
     "branch": "keymindCascade",
-    "last_version": "v1.19.0.1",
-    "last_commit": "f35d9e196"
+    "last_version": "v1.19.0.2",
+    "last_commit": "1a6e5376e"
   },
   "ported": [
     "keymind: echo-cancelled flood/direct retries, CR ladder, presets (v2.2)",
@@ -23,7 +23,8 @@
     "keymind 1.18.0.2: tx.reply limited to admin CLI replies; discovery.node.responses / discovery.region.responses (1.18.0.4)",
     "keymind 1.18.0.3: advert layout checks (no unsigned tail, flagged fields present) + routed-direct advert signature check, radio2.advert midpoint flood advert, regional MediaMesh presets (1.18.0.3.1)",
     "official 1.19.0: reply echo guard, CLI UTF-8 check + ERR_EVENT_DIAG1, separate REQ replay counter, admins never evicted, ro.password + distinct passwords, shared-password logins RAM-only/no saved eviction, no-CRC rx drop (XL only) (1.18.0.3.2)",
-    "keymind 1.19.0.1: region unknown auto|allow|deny|all, wildcard except-text/except-advert, #BlackHole86 sink, 45 s cold-start repeat hold, admin reply policy (primary/rx-only radio2), deferred login on isolated rx-only radio2, reserved CLI reply timestamp, ACK seen-after-queue + exact next-hop ACK echo, TRACE layout check, per-profile retry SNR floor (XL, 1.19.0.1.1)"
+    "keymind 1.19.0.1: region unknown auto|allow|deny|all, wildcard except-text/except-advert, #BlackHole86 sink, 45 s cold-start repeat hold, admin reply policy (primary/rx-only radio2), deferred login on isolated rx-only radio2, reserved CLI reply timestamp, ACK seen-after-queue + exact next-hop ACK echo, TRACE layout check, per-profile retry SNR floor (XL, 1.19.0.1.1)",
+    "keymind 1.19.0.2: retry TX-queue reserve (TXQ_SIZE/5), drop still-blocked retries after the busy wait, per-spell busy wait, get radio.chip (XL, 1.19.0.2.1)"
   ],
   "declined": [
     "keymind: LoRa OTA install (needs bootloader; ~10 KB patch limit on STM32F103 \u2014 paused, see Cheapeater OTA design)",
@@ -34,6 +35,7 @@
     "keymind 1.18.0.2: set radio/freq live apply after 2 s (official keeps reboot-to-apply), RXPS / PowerSaving (no DIO1), busy-radio deferred apply, telemetry type controls/spacing, LR11xx/LR2021/W12, nRF52/ESP32 SPI, bootloader migration",
     "keymind 1.18.0.3: per-profile flood controls/deferred floods, MediaMesh forwarding region, split RX/TX bridge modes, radio presets, live-apply preset confirm, wardriving filter, emergency sleep/operating hours, beacon auto TX power, uncoded LoRa profiles, AGC/RXPS pulse maintenance, W12/LR2021/T096, ESP-NOW, OTA install, telemetry extrema",
     "official 1.19.0: telemetry SUBSCRIBE push on repeaters, advert.loc/GPS rework/guard, CC310, BaseChatMesh, UI, LR2021/LR11xx/kiss_modem; history queries reverted upstream",
-    "keymind 1.19.0.1: flood.max.unscoped.<type>, read-only admin query deferral under tx.reply off, duplicate-text ACK replay (companion/room), radio2 failed-return recovery + packet reserve, telemetry.access / read-only telemetry CLI, Packet Filter v2.2, GFSK OTA, RXPS/CAD/TCXO/LR11xx/LR2021/SX1276 drivers, MQTT/Observer/Wi-Fi/ESP-NOW/GPS/display/USB lock/idle poll"
+    "keymind 1.19.0.1: flood.max.unscoped.<type>, read-only admin query deferral under tx.reply off, duplicate-text ACK replay (companion/room), radio2 failed-return recovery + packet reserve, telemetry.access / read-only telemetry CLI, Packet Filter v2.2, GFSK OTA, RXPS/CAD/TCXO/LR11xx/LR2021/SX1276 drivers, MQTT/Observer/Wi-Fi/ESP-NOW/GPS/display/USB lock/idle poll",
+    "keymind 1.19.0.2: Meshtext relay on repeaters, telemetry.volt.i2c.interval, companion radio readback rounding, GFSK OTA/browser OTA/bootloader updates/firmware slots, mesh games, ESP32/nRF52 RAM and pool fits"
   ]
 }

@@ -1,6 +1,6 @@
 /*
  * Spectra-Cascadia — Native MeshCore Repeater for STM32F103C8T6 + SX1262 (DX-LR30)
- * Version: 1.19.0.1.1 (Halo Keymind Cascade 1.19.0.1, on official MeshCore 1.19.0, + Spectra-Cascadia release 1)
+ * Version: 1.19.0.2.1 (Halo Keymind Cascade 1.19.0.2, on official MeshCore 1.19.0, + Spectra-Cascadia release 1)
  *
  * Built with -DSPECTER_XL (the "XL" 128 KB build) it also accepts logins from the
  * normal MeshCore app: status, telemetry, neighbours and the full CLI over the air.
@@ -48,7 +48,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.1.1" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.2.1" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -1449,6 +1449,14 @@ static void rt_service(void) {
         if (!r.left) { r.used = false; continue; }    // final echo window expired
         if (fwd_paused(!r.direct)) { r.used = false; continue; }   // battery pause: no more relay retries
         r.left--; r.attempt++; r.armed = false;
+#ifdef SPECTER_XL
+        // Retry reserve (Halo Keymind Cascade 1.19.0.2, Mesh::obtainRetryPacket): a retry
+        // takes a queue slot only while more than TXQ_SIZE/5 stay free, so the ACKs and
+        // replies the next received packets need still fit when retries pile up.
+        int fr = 0;
+        for (int k = 0; k < TXQ_SIZE; k++) fr += !txq[k].used;
+        if (fr <= TXQ_SIZE / 5) { r.used = false; continue; }
+#endif
         int q = txq_push1(r.buf, r.len, r.pri, 0, r.prof);
         if (q < 0) { r.used = false; continue; }
         txq[q].rslot = i;
@@ -1481,7 +1489,19 @@ static void txq_service(uint32_t irq) {
             stat_lbt++;
             return;
         }
+#ifdef SPECTER_XL
+        // Still busy after the wait (Halo Keymind Cascade 1.19.0.2, ChannelAdmission::DropRetry):
+        // an automatic retry is optional, so drop it (and its slot) instead of forcing it out
+        // over someone else's packet. Original packets and ACKs keep the forced send.
+        if (t.rslot >= 0 && rt[t.rslot].used && rt[t.rslot].attempt) {
+            rt_free(t.rslot);
+            return;
+        }
+#endif
     }
+#ifdef SPECTER_XL
+    else t.busy_since = 0;                           // each busy spell gets its own wait
+#endif
     budget_refill();
     uint32_t toa = airtime_ms(t.len);
     if (budget_ms < toa / 2) {
@@ -2984,6 +3004,9 @@ XL_HI static void handle_get(const char* k, char* reply) {
     const ExtKey* e = ext_find(k);
     if (e) { ext_get(e, reply); return; }
     if (!strcmp(k, "retry.preset")) { sprintf(reply, "> %s", ext.preset < 3 ? preset_names[ext.preset] : "custom"); return; }
+#ifdef SPECTER_XL
+    if (!strcmp(k, "radio.chip")) { strcpy(reply, "SX1262"); return; }   // Halo Keymind Cascade 1.19.0.2
+#endif
     if (!strcmp(k, "clock.sync.status")) { clock_status(reply); return; }
     if (!strcmp(k, "battery")) {
         sprintf(reply, "> %lu mV (%s)", (unsigned long)battery_mv(), ext.bat_pin ? (ext.bat_pin == 1 ? "PB0" : "PB1") : "VDD");

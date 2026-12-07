@@ -1206,6 +1206,43 @@ int main() {
         on_receive(txe, sizeof(txe), 0);
         CHECK(!rt_any(), "other direct types keep the shorter-path echo rule");
         ext.d_count = c0; ext.d_heard = hd; clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false; }
+      // Halo Keymind Cascade 1.19.0.2: retries leave room for ACKs, and a retry still facing a busy
+      // channel after the wait is dropped instead of forced out
+      { uint8_t c0 = ext.d_count, hd = ext.d_heard; ext.d_count = 2; ext.d_heard = 0;
+        for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+        uint8_t pk[] = { (PT_ACK << 2) | ROUTE_DIRECT, 0x03, own_pubkey[0], nb(1), nb(2), 0x91, 0x92, 0x93, 0x94 };
+        auto arm = [&](uint8_t tag) {
+          pk[5] = tag; clearq(); on_receive(pk, sizeof(pk), 0); fake_ms += 10000; txq_service(0);
+        };
+        auto fill = [&](int leave_free) {     // park far-future items until only leave_free slots stay free
+          int f = 0; for (int i = 0; i < TXQ_SIZE; i++) f += !txq[i].used;
+          for (int i = 0; i < TXQ_SIZE && f > leave_free; i++)
+            if (!txq[i].used) { txq[i].used = true; txq[i].rslot = -1; txq[i].pri = 0; txq[i].prof = 0; txq[i].due = fake_ms + 3600000UL; f--; }
+        };
+        arm(0xA1);
+        CHECK(rt_any() && queued() == 0, "reserve: relayed ACK sent, retry armed");
+        fill(TXQ_SIZE / 5); uint32_t r0 = stat_retry;
+        fake_ms += 10000; rt_service();
+        CHECK(!rt_any() && stat_retry == r0 && queued() == TXQ_SIZE - TXQ_SIZE / 5,
+              "reserve: with only TXQ_SIZE/5 slots free the retry is dropped, the slot stays for ACKs");
+        arm(0xA2); fill(TXQ_SIZE / 5 + 1);
+        fake_ms += 10000; rt_service();
+        CHECK(stat_retry == r0 + 1 && queued() == TXQ_SIZE - TXQ_SIZE / 5, "reserve: one more free slot and the retry is queued");
+        // retry against a channel that stays busy
+        for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+        arm(0xA3); fake_ms += 10000; rt_service();
+        CHECK(queued() == 1 && rt_any(), "busy: retry queued");
+        cli("set cad on"); radio.scan_result = RADIOLIB_LORA_DETECTED;
+        int tx0 = radio.tx_count;
+        for (int i = 0; i < 6; i++) { fake_ms += 1000; txq_service(0); }
+        CHECK(radio.tx_count == tx0 && queued() == 0 && !rt_any(), "busy: retry dropped after the 4 s wait, not forced out");
+        // the original packet still goes out after the same wait
+        pk[5] = 0xA4; clearq(); on_receive(pk, sizeof(pk), 0);
+        for (int i = 0; i < 12; i++) { fake_ms += 1000; txq_service(0); }
+        CHECK(radio.tx_count == tx0 + 1 && queued() == 0 && rt_any(), "busy: the original ACK is still sent after the wait");
+        radio.scan_result = RADIOLIB_CHANNEL_FREE; cli("set cad off");
+        ext.d_count = c0; ext.d_heard = hd; clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false; }
+      CHECK(cli("get radio.chip") == "SX1262", "get radio.chip (1.19.0.2)");
       // TRACE layout
       { uint8_t tr[] = { (PT_TRACE << 2) | ROUTE_DIRECT, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, own_pubkey[0], own_pubkey[1], nb(1) };
         clearq(); on_receive(tr, sizeof(tr), 0);

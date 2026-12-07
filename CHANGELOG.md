@@ -3,11 +3,63 @@
 All notable changes to Spectra-Cascadia (formerly SPECTER) firmware are documented here.
 
 Version numbers follow the Halo Keymind Cascade release this one tracks (the
-first four numbers, currently 1.19.0.1; its first three are the official
+first four numbers, currently 1.19.0.2; its first three are the official
 MeshCore release, 1.19.0), plus a fifth number for our own releases on that
 base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
+
+## [1.19.0.2.1] - 2026-12-07
+
+Rolls in the repeater-relevant changes from Halo Keymind Cascade **1.19.0.2** (preview
+`keymind-cascade-v1.19.0.2-preview3`), still on official MeshCore 1.19.0. **Auto-ported by the upstream-sync task and
+not yet tested on hardware.** Everything here is XL only (none of it is a security or wire-compatibility fix); the
+standard image is unchanged apart from the version.
+
+### Changed (XL)
+- Automatic flood/direct retries keep room for ACKs and replies: a retry only takes a TX-queue slot while more than
+  a fifth of the queue (1 of 8 slots) stays free; otherwise that retry is given up
+- A retry still facing a busy channel after the 4 s listen-before-talk wait is dropped (with its remaining retries)
+  instead of being forced out over another packet. Original packets and ACKs are still sent after the wait as before
+- Each busy spell gets its own 4 s wait: a queued packet that saw a clear channel but was held by the airtime budget
+  starts a fresh wait the next time the channel is busy
+
+### Added (XL)
+- `get radio.chip` → `SX1262` (upstream reply text, no `> ` prefix)
+
+### Upstream sync
+Range reviewed: mikecarper/MeshCore `keymindCascade` f35d9e19 → 1a6e5376 (Halo Keymind Cascade 1.19.0.1 preview 3 →
+1.19.0.2 preview 3, tag `keymind-cascade-v1.19.0.2-preview3`, 98 commits), repeater-relevant files. No new official
+MeshCore release (still `repeater-v1.19.0`).
+
+Ported (XL):
+- [Protect ACK capacity under retry congestion](https://github.com/mikecarper/MeshCore/commit/e047c3e3719a584494079d7883359cad42be0386): the retry packet reserve
+  (`min(pool/5, 6)` → `TXQ_SIZE/5` on our 8-slot queue) and dropping a still-blocked retry (`ChannelAdmission::DropRetry`)
+- [Report the LoRa chip through the Keymind CLI](https://github.com/mikecarper/MeshCore/commit/a7aa3ea542ca4abf5a382e14fdca42b0126db19a) (`get radio.chip`)
+
+Already have / not applicable:
+- Per-packet busy-wait tracking from [e047c3e3](https://github.com/mikecarper/MeshCore/commit/e047c3e3719a584494079d7883359cad42be0386): our TX queue has always
+  timed the busy wait per queued packet (`busy_since`); only the reset on a clear channel was missing (added above)
+- The passive (no-CAD) channel check for retries: our listen-before-talk doesn't restart RX for CAD unless `cad on`,
+  so the final "one ordinary check" is the same check we already make
+- [Fit constrained STM32 firmware](https://github.com/mikecarper/MeshCore/commit/2f9c98a7f08a12700f0807bf6b35e7f06ebaa81c): size-only refactor (compact prefs/rxdelay
+  code for their STM32 builds), no behaviour change
+
+Declined:
+- [Relay public Meshtext traffic on MeshCore repeaters](https://github.com/mikecarper/MeshCore/commit/1a6e5376e4ed8550b2f0c5feaf08c2d786cbce7a): Meshtext
+  (Meshtastic-compatible) relay on radio2, declined as before: a second protocol stack, settings file and ~2 KB+ code
+- [Average I2C voltage history at per-channel sampling rates](https://github.com/mikecarper/MeshCore/commit/51b0e5d3cf63065a145cc4d4820b57d7108a522a)
+  (`telemetry.volt.i2c.interval`): we have no telemetry history or I2C sensors
+- [Round Companion radio settings on protocol readback](https://github.com/mikecarper/MeshCore/commit/fc24922408959b8888c6df6773f148b6e966fba4): companion only
+- GFSK OTA speed/recovery ([d72c889f](https://github.com/mikecarper/MeshCore/commit/d72c889f0b047c5fa1139909a9cdffe0c33053b3)) and its RadioLib wrapper
+  changes, browser OTA signing, [bootloader updates over Browser LoRa OTA](https://github.com/mikecarper/MeshCore/commit/a5f60a0cd5b89125fe6f79348d0bc163ba465399),
+  nRF52/ESP32 firmware slots ([046fcc52](https://github.com/mikecarper/MeshCore/commit/046fcc5278396ce510c3a55968f908fe2bc9ee97)): OTA install, out of scope
+- [Mesh games / room hosting](https://github.com/mikecarper/MeshCore/commit/0eb01e714e6c545d0b420e9e70ab9956f696f489), companion RTC/CLI inbox, Bluetooth DFU,
+  [ESP32 packet pool sizing](https://github.com/mikecarper/MeshCore/commit/e9fd2a59d278487153160283b7eca66a2afaf28e), Heltec V4/RAK/T-LoRa RAM fits, docs
+  ([one-byte flood limits](https://github.com/mikecarper/MeshCore/commit/5e7d0a9868d56df64284f75b8a89af97b4dd7cdf), power saving, Meshtext setup): out of scope
+
+Size: standard image 63,476 bytes (EU 63,484), unchanged. XL lower 62 KB 51.1 KB used (+116 bytes), static RAM
+14,316 bytes (unchanged).
 
 ## [1.19.0.1.1] - 2026-12-04
 
