@@ -10,6 +10,7 @@
 #define RADIOLIB_ERR_PACKET_TOO_LONG -4
 #define RADIOLIB_ERR_CRC_MISMATCH -7
 #define RADIOLIB_SX126X_RX_TIMEOUT_INF 0xFFFFFF
+typedef uint32_t RadioLibIrqFlags_t;
 #define RADIOLIB_IRQ_RX_DEFAULT_FLAGS 0
 #define RADIOLIB_IRQ_RX_DEFAULT_MASK 0
 #define RADIOLIB_IRQ_PREAMBLE_DETECTED 3
@@ -32,7 +33,8 @@ struct SX1262 {
   uint64_t getTimeOnAir(size_t len) { return (uint64_t)(len * 2000 + 40000); } // ~2ms/byte fake
   int startReceive(uint32_t,uint32_t,uint32_t,size_t) { return 0; }
   uint32_t irq = 0;
-  uint32_t getIrqFlags() { return irq | RADIOLIB_SX126X_IRQ_TX_DONE; }
+  int irq_reads = 0;
+  uint32_t getIrqFlags() { irq_reads++; return irq | RADIOLIB_SX126X_IRQ_TX_DONE; }
   int clearIrqFlags(uint32_t f) { irq &= ~f; return 0; }
   int standby() { return 0; }
   uint8_t last_tx[256]; size_t last_tx_len = 0; int tx_count = 0;

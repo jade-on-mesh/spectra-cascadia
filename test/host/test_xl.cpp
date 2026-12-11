@@ -56,6 +56,9 @@ void bkp_write(uint16_t v) { fake_bkp = v; }
 void enter_standby(void) { throw StandbyEntered(); }
 struct BootloaderEntered {};
 void rom_bootloader(void) { throw BootloaderEntered(); }
+static bool fake_dio1_wired = true, fake_dio1_level = false;
+bool dio1_high(void) { return fake_dio1_level; }
+bool dio1_selftest_hw(void) { return fake_dio1_wired; }
 static uint16_t fake_bkp_dr[8];
 static uint32_t fake_csr = (1UL << 27) | (1UL << 26);     // power-on
 uint16_t bkp_get(int n) { return fake_bkp_dr[n]; }
@@ -830,6 +833,40 @@ int main() {
       fake_ms += 7UL * 3600000UL; loop();
       CHECK(stat_radio_wd == f0 + 1, "off: never fires");
       cli("set radio.watchdog 6"); last_rx_ms = fake_ms; clearq(); }
+
+    // ── issue #1: DIO1 on PC15, radio.irq (test build, RAM only)
+    { int8_t was = dio1_ok;
+      dio1_ok = 0;
+      CHECK(cli("set radio.irq dio1").find("Error: DIO1 isn't wired") == 0, "radio.irq: refused when the self-test failed");
+      CHECK(cli("get radio.irq").find("> off (DIO1 not wired") == 0, "radio.irq: off on an unwired board");
+      dio1_ok = 1;
+      CHECK(cli("set radio.irq banana") == "Error: off, dio1 or stop", "radio.irq: bad value");
+      CHECK(cli("set radio.irq dio1").find("OK - radio.irq dio1") == 0, "radio.irq dio1 accepted");
+      clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+      activity_at = 0; header_seen = false; fake_dio1_level = false;
+      int r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads == r0, "dio1: DIO1 low, no SPI poll");
+      fake_dio1_level = true; r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads > r0, "dio1: DIO1 high, flags read");
+      fake_dio1_level = false;
+      radio.irq = RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED; fake_dio1_level = true; loop();
+      CHECK(activity_at != 0, "dio1: a stray preamble starts the usual time limit");
+      fake_ms += 2000; loop();
+      CHECK(activity_at == 0, "dio1: and is let go when it expires");
+      radio.irq = 0; fake_dio1_level = false;
+      activity_at = fake_ms; r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads > r0, "dio1: polls while a packet may be arriving");
+      activity_at = 0; header_seen = false;
+      CHECK(cli("set radio.irq stop").find("OK - radio.irq stop") == 0 && rtc_ok, "radio.irq stop accepted");
+      CHECK(cli("get radio.irq").find("> stop (DIO1 wired, not saved)") == 0, "get radio.irq shows the mode");
+      console_until = fake_ms; reboot_pending = false;   // a reboot earlier in the tests never happened
+      CHECK(idle_ok(), "stop: idle with nothing queued");
+      console_until = fake_ms + 5000; CHECK(!idle_ok(), "stop: console activity keeps it awake");
+      console_until = fake_ms; log_on = true; CHECK(!idle_ok(), "stop: logging keeps it awake"); log_on = false;
+      CHECK(cli("set radio.irq off") == "OK - radio.irq off (test build: until reboot)", "radio.irq off");
+      r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads > r0, "off: polls every loop again");
+      dio1_ok = was; clearq(); }
 
     // ── 1.17.1.2: login attempt limits
     { limiter_on = true; xl_lg_n = 0; xl_lock_until = 0; xl_bad = 0; xl_lock_level = 0;
