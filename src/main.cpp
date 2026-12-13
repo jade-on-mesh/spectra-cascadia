@@ -3512,7 +3512,6 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
         if (n != 0 && n != 1 && n != 16 && n != 32) { strcpy(reply, "Error: off, on, 16 or 32 (sender preamble)"); return; }
         if (n) {
             if (dio1_ok != 1) { strcpy(reply, "Error: needs DIO1 on PC15 (polling would wake the radio)"); return; }
-            if (r2_active()) { strcpy(reply, "Error: not while radio2 is on"); return; }
             uint8_t pre = n == 1 ? base_pre(cfg.sf) : n;
             if (pre > base_pre(cfg.sf)) { strcpy(reply, "Error: longer than this node's own preamble"); return; }
             if (!irq_mode) irq_mode = 1;                       // the dio1 gate: no polling
@@ -3520,7 +3519,8 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
         } else rxps_pre = 0;
         rxps_fail = rxps_rearms = 0;
         rx_start();
-        if (rxps_pre && !rxps_armed) sprintf(reply, "OK - but continuous RX: a %u-symbol preamble is too short to sleep at SF%u", rxps_pre, cfg.sf);
+        if (rxps_pre && r2_active()) strcpy(reply, "OK - radio.rxps on: waits while radio2 is on (starts if radio2.battery pauses it)");
+        else if (rxps_pre && !rxps_armed) sprintf(reply, "OK - but continuous RX: a %u-symbol preamble is too short to sleep at SF%u", rxps_pre, cfg.sf);
         else sprintf(reply, "OK - radio.rxps %s (test build: until reboot)", v);
         return;
     } else if (!strcmp(k, "radio.irq")) {

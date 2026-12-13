@@ -911,12 +911,15 @@ int main() {
       CHECK(cli("set radio2.battery 3600 3620").find("Error: radio2.battery") == 0, "radio2.battery: resume must be 50 mV above");
       CHECK(cli("set radio2.battery 3600 3900").find("OK - radio2 pauses below 3600mV") == 0, "radio2.battery set");
       CHECK(r2_active(), "r2+ps: relaying");
+      cli("set radio.irq dio1");
+      CHECK(cli("set radio.rxps on").find("OK - radio.rxps on: waits while radio2 is on") == 0 && !rxps_armed, "rxps: set ahead, waits for radio2");
       set_pin_mv(8, 1750, 3300);                                     // 3.50 V
       next_batt_s = 0; fake_ms += 31000; battery_monitor(uptime_s());
       CHECK(r2_active(), "radio2.battery: one low reading isn't enough");
       next_batt_s = 0; fake_ms += 31000; battery_monitor(uptime_s());
       CHECK(!r2_active() && r2_apply_at, "radio2.battery: paused after two low readings");
       loop(); clearq();
+      CHECK(rxps_armed || cfg.sf > 8, "radio2 paused: rxps takes over");
       CHECK(cli("get radio2.status") == "> PAUSED (battery): radio only" && cli("get radio2").find("PAUSED (battery)") != std::string::npos, "radio2.status shows the pause");
       CHECK(cli("get radio2.battery").find("PAUSED") != std::string::npos, "get radio2.battery shows the pause");
       set_pin_mv(8, 1850, 3300);                                     // 3.70 V: inside the hysteresis
@@ -926,6 +929,8 @@ int main() {
       for (int i = 0; i < 2; i++) { next_batt_s = 0; fake_ms += 31000; battery_monitor(uptime_s()); }
       CHECK(r2_active(), "radio2.battery: resumes at the resume voltage");
       loop(); clearq();
+      CHECK(!rxps_armed, "radio2 resumed: continuous RX again");
+      cli("set radio.rxps off");
       // hop-aware stop: radio2 no longer blocks STOP when DIO1 is wired
       cli("set radio.irq stop"); console_until = fake_ms; reboot_pending = false; clearq();
       for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
