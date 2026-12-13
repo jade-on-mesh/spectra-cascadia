@@ -938,6 +938,17 @@ int main() {
       CHECK(idle_ok(), "stop: idles between radio2 hops with DIO1");
       fake_dio1_level = false; { int r0 = radio.irq_reads; loop(); CHECK(radio.irq_reads == r0, "radio2 + gate: no SPI poll while DIO1 is low"); }
       dio1_ok = 0; CHECK(!idle_ok(), "stop: radio2 without DIO1 stays awake"); dio1_ok = 1;
+      // test5: a queued send no longer keeps it awake; STOP wakes 1 ms before it's due
+      { uint8_t pk[20] = { 0x11, 0 }; clearq();
+        CHECK(next_due_ms() == INT32_MAX, "test5: nothing queued");
+        int q = txq_push1(pk, sizeof pk, 1, 700, cur_prof);
+        CHECK(q >= 0 && idle_ok(), "test5: idles with a send waiting");
+        int32_t d = next_due_ms(); CHECK(d > 600 && d <= 700, "test5: next_due_ms finds the waiting send");
+        if (q >= 0) txq[q].prof = !cur_prof;
+        CHECK(next_due_ms() == INT32_MAX, "test5: a send for the other profile waits for the hop");
+        clearq(); }
+      { uint32_t m0 = sw_max_ok_us, n0 = sw_count; sw_quiet = true; radio_tune(!cur_prof); sw_quiet = false;
+        CHECK(sw_max_ok_us == m0 && sw_count == n0 + 1, "test5: hops straight out of STOP aren't timed"); }
       cli("set radio.irq off"); cli("set radio2.battery off"); cli("set radio2 off"); cli("set battery.pin off");
       CHECK(cli("get radio2.battery") == "> off (not saved)", "radio2.battery off");
       dio1_ok = was; irq_mode = 0; clearq(); }

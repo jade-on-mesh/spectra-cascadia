@@ -49,7 +49,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.2.1-dio1-test4" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.2.1-dio1-test5" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -1186,6 +1186,7 @@ static bool rx_active(uint32_t irq) {
 static uint8_t  cur_prof = 0;                  // profile the radio is tuned to
 static uint16_t pre_eff[2], pre_need[2];       // preambles in use / uncapped recommendation
 static uint32_t sym_us[2], visit_us[2], visit_start_us = 0;
+static bool     sw_quiet = false;              // radio.irq stop: this hop's time isn't a fair sample
 static uint32_t sw_count = 0, sw_fail = 0, sw_max_us = 0, sw_max_ok_us = 0;
 static uint8_t  sw_test[2];                    // successful hops into each profile since the pair changed
 static uint32_t r2_rxn[2], r2_txn[2];
@@ -1259,11 +1260,15 @@ static bool radio_tune(uint8_t p) {
     rx_start();
     uint32_t dt = micros() - t0;
     sw_count++;
+#ifdef SPECTER_XL
+    if (!sw_quiet && dt > sw_max_us) sw_max_us = dt;     // hops straight out of STOP aren't timed:
+#else                                                    // SysTick is restarted under them
     if (dt > sw_max_us) sw_max_us = dt;
+#endif
     if (cur_prof != p && sw_test[p] < 4) sw_test[p]++;
     cur_prof = p;
     prof_windows(p);
-    if (dt > sw_max_ok_us) { sw_max_ok_us = dt; r2_timing(); }        // a slower hop lengthens preambles
+    if (!sw_quiet && dt > sw_max_ok_us) { sw_max_ok_us = dt; r2_timing(); }   // a slower hop lengthens preambles
     visit_start_us = micros();
     return true;
 }
@@ -4133,9 +4138,25 @@ static bool idle_ok(void) {
     if (r2_active() && dio1_ok != 1) return false;      // radio2 needs DIO1 to sleep between hops
     if (log_on || timers_dirty || tr_apply_at || xl_reboot_at || xl_acl_dirty_at || reboot_pending) return false;
     if ((int32_t)(millis() - console_until) < 0) return false;
-    for (int i = 0; i < TXQ_SIZE; i++) if (txq[i].used) return false;
-    if (rt_any()) return false;
     return true;
+}
+// ms until the next queued send or armed retry falls due (test5: STOP sleeps until then);
+// INT32_MAX when nothing is waiting. A send for the other radio2 profile waits for a hop.
+static int32_t next_due_ms(void) {
+    uint32_t now = millis();
+    int32_t best = INT32_MAX;
+    for (int i = 0; i < TXQ_SIZE; i++) {
+        if (!txq[i].used) continue;
+        if (r2_active() && txq[i].prof != cur_prof) continue;
+        int32_t d = (int32_t)(txq[i].due - now);
+        if (d < best) best = d;
+    }
+    for (int i = 0; i < RT_SLOTS; i++) {
+        if (!rt[i].used || !rt[i].armed) continue;
+        int32_t d = (int32_t)(rt[i].due - now);
+        if (d < best) best = d;
+    }
+    return best;
 }
 static void idle_stop(void) {
 #if defined(ARDUINO_ARCH_STM32)
@@ -4152,6 +4173,8 @@ static void idle_stop(void) {
         if (el + 1500 >= v) { __enable_irq(); __WFI(); return; }       // too close to bother
         hop_at = (uint32_t)((uint64_t)(v - el) * lsi_tps / 1000000);
     }
+    int32_t due = next_due_ms();                                // a queued send: wake 1 ms before it
+    if (due < 3) { __enable_irq(); __WFI(); return; }
     uint32_t c0 = rtc_count();
     hop_at += c0;
     rtc_cfg(true);
@@ -4160,6 +4183,10 @@ static void idle_stop(void) {
     // long before the next packet could overwrite the SX1262's buffer.
     uint32_t nap = dio1_ok == 1 ? 200 : preamble_ms / 3 < 5 ? 5 : preamble_ms / 3 > 50 ? 50 : preamble_ms / 3;
     uint32_t a = hop ? hop_at - lsi_tps / 2500 : c0 + lsi_tps * nap / 1000;   // hop: 400 µs early
+    if (due != INT32_MAX) {
+        uint32_t d = c0 + (uint32_t)((uint64_t)(due - 1) * lsi_tps / 1000);
+        if ((int32_t)(d - a) < 0) a = d;
+    }
     RTC->ALRH = a >> 16; RTC->ALRL = a & 0xFFFF;
     rtc_cfg(false);
     RTC->CRL &= ~RTC_CRL_ALRF; EXTI->PR = EXTI_PR_PR17;
@@ -4182,9 +4209,11 @@ static void idle_stop(void) {
     st_stop_ms += slept; st_stops++;
     SysTick->CTRL |= SysTick_CTRL_TICKINT_Msk;
     __enable_irq();                                             // the waking ISR runs here
-    if (hop && (pr & EXTI_PR_PR17) && !(pr & EXTI_PR_PR15) && !dio1_high()) {
+    // the hop alarm (not a send's earlier one): hop on the RTC tick
+    if (hop && (pr & EXTI_PR_PR17) && !(pr & EXTI_PR_PR15) && !dio1_high() &&
+        (int32_t)(rtc_count() - (hop_at - lsi_tps / 2500)) >= 0) {
         while ((int32_t)(rtc_count() - hop_at) < 0) {}          // ≤400 µs to the exact hop time
-        radio_tune(!cur_prof);
+        sw_quiet = true; radio_tune(!cur_prof); sw_quiet = false;
         st_hops++;
     }
 #else
