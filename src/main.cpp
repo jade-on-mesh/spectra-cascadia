@@ -49,7 +49,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.2.1-dio1-test2" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.2.1-dio1-test3" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -964,10 +964,41 @@ static bool radio_init(void) {
     return true;
 }
 
+#ifdef SPECTER_XL
+// RX duty cycling (radio.rxps, TEST BUILD): the SX1262 sleeps between listening windows
+// sized so any preamble at least as long as ours overlaps one (RadioLib's
+// startReceiveDutyCycleAuto: 8 symbols must be heard, 12 at SF6). An SPI access while it
+// sleeps wakes it into standby, deaf, so this needs DIO1 and the radio.irq gate (no
+// polling), and everything else that touches the radio re-arms it (rxps_rearm).
+static uint8_t  rxps_pre = 0;                  // 0 off, else the sender preamble assumed (symbols)
+static bool     rxps_auto = false;             // "on": follow this node's own preamble (32 at SF5-8, 16 above)
+static bool     rxps_armed = false;
+static uint32_t rxps_rx_us = 0, rxps_sleep_us = 0, rxps_fail = 0, rxps_rearms = 0, rxps_at = 0;
+static uint8_t  irq_mode_x(void);
+static bool     r2_active(void);
+#endif
+
 static void rx_start(void) {
     // DIO1 (where wired) is raised by every flag the loop looks at, so "DIO1 low" means
     // "nothing to read": radio.irq can skip the SPI poll and sleep until it rises.
     const RadioLibIrqFlags_t f = RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED);
+#ifdef SPECTER_XL
+    rxps_armed = false;
+    if (rxps_auto && rxps_pre) rxps_pre = base_pre(cfg.sf);  // follows SF changes
+    if (rxps_pre && irq_mode_x() && !r2_active()) {
+        // the same windows RadioLib picks, kept for "get radio.rxps"
+        uint32_t sym = ((uint32_t)10000 << cfg.sf) / (cfg.bw_hz / 100), mins = cfg.sf <= 6 ? 12 : 8;
+        if (rxps_pre > 2 * mins) {
+            uint32_t sl = sym * (rxps_pre - 2 * mins);
+            uint32_t a = (sym * (rxps_pre + 1) - (sl - 1000)) / 2, b = sym * (mins + 1);
+            rxps_rx_us = a > b ? a : b; rxps_sleep_us = sl;
+        } else { rxps_rx_us = rxps_sleep_us = 0; }
+        if (radio.startReceiveDutyCycleAuto(rxps_pre, 0, f, f) == RADIOLIB_ERR_NONE) {
+            rxps_armed = rxps_sleep_us != 0; rxps_at = millis();
+            if (rxps_armed) return;
+        } else rxps_fail++;
+    }
+#endif
     radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, f, f, 0);
 }
 
@@ -983,6 +1014,7 @@ static void rx_start(void) {
 #define PIN_DIO1_IRQ PC15
 static uint8_t  irq_mode = 0;              // 0 off, 1 dio1, 2 stop
 static int8_t   dio1_ok = -1;              // -1 not tested, 0 not wired, 1 wired
+static uint8_t  irq_mode_x(void) { return dio1_ok == 1 ? irq_mode : 0; }   // gated on DIO1
 static bool     rtc_ok = false;
 static uint32_t irq_since_ms = 0, st_stop_ms = 0, st_stops = 0, st_spi_skip = 0;
 static volatile uint32_t st_wake_dio = 0, st_wake_uart = 0, st_wake_rtc = 0;
@@ -1105,7 +1137,7 @@ static bool channel_busy(uint32_t irq) {
 #ifdef SPECTER_XL
     // int.thresh: RSSI above the noise floor counts as busy (RadioLibWrapper::isChannelActive).
     // Not while scanning two profiles: there is no single noise floor then.
-    if (app.int_thresh && noise_floor && !r2_active() && radio.rssiInst() > noise_floor + app.int_thresh) return true;
+    if (app.int_thresh && noise_floor && !r2_active() && !rxps_armed && radio.rssiInst() > noise_floor + app.int_thresh) return true;
     // cad: ask the SX1262 whether a LoRa preamble is on the air right now (only when idle)
     if (more.cad && !(irq & (RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID))) {
         int16_t r = radio.scanChannel();
@@ -1119,6 +1151,7 @@ static bool channel_busy(uint32_t irq) {
 // A packet is arriving (preamble or header seen, within its time limits).
 static bool rx_active(uint32_t irq) {
     uint32_t now = millis();
+    bool cleared = true;
     if (irq & RADIOLIB_SX126X_IRQ_HEADER_ERR) {
         radio.clearIrqFlags(IRQ_ACTIVITY_CLEAR);
     } else if (irq & RADIOLIB_SX126X_IRQ_HEADER_VALID) {
@@ -1129,8 +1162,14 @@ static bool rx_active(uint32_t irq) {
         if (activity_at == 0) activity_at = now;
         if (now - activity_at <= preamble_ms) return true;
         radio.clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
-    }
+    } else cleared = false;
     activity_at = 0; header_seen = false;
+#ifdef SPECTER_XL
+    // the SPI access may have woken a duty-cycling radio into standby: start it again
+    if (cleared && rxps_pre) { rxps_rearms++; rx_start(); }
+#else
+    (void)cleared;
+#endif
     return false;
 }
 
@@ -2552,6 +2591,9 @@ static int32_t  nf_sum = 0;
 static uint32_t nf_next_ms = 0;
 static void noise_floor_sample(uint32_t irq) {
     if (r2_active()) return;                           // no single channel to measure while scanning
+#ifdef SPECTER_XL
+    if (rxps_armed) return;                            // RSSI is meaningless (and SPI wakes it) while duty cycling
+#endif
     if ((int32_t)(millis() - nf_next_ms) < 0 || header_seen ||
         (irq & (RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID))) return;
     nf_next_ms = millis() + 250;
@@ -3215,6 +3257,18 @@ XL_HI static void handle_get(const char* k, char* reply) {
     else if (!strcmp(k, "rxdelay")) {
         char a2[12]; sprintf(reply, "> %s (better copies %lu)", fmt_fixed(a2, more.rxdelay_x10, 1), (unsigned long)stat_better);
     }
+    else if (!strcmp(k, "radio.rxps")) {
+        if (!rxps_pre) strcpy(reply, "> off (not saved)");
+        else if (!rxps_armed) sprintf(reply, "> %s: continuous RX (%s) fail=%lu", rxps_auto ? "on" : "custom",
+                                      r2_active() ? "radio2 is on" : !irq_mode_x() ? "needs radio.irq" : "preamble too short to sleep",
+                                      (unsigned long)rxps_fail);
+        else sprintf(reply, "> %s: pre=%u rx=%lu.%lums sleep=%lu.%lums (%lu%% listening) rearms=%lu fail=%lu (not saved)",
+                     rxps_auto ? "on" : "custom", rxps_pre,
+                     (unsigned long)(rxps_rx_us / 1000), (unsigned long)(rxps_rx_us / 100 % 10),
+                     (unsigned long)(rxps_sleep_us / 1000), (unsigned long)(rxps_sleep_us / 100 % 10),
+                     (unsigned long)(rxps_rx_us * 100 / (rxps_rx_us + rxps_sleep_us)),
+                     (unsigned long)rxps_rearms, (unsigned long)rxps_fail);
+    }
     else if (!strcmp(k, "radio.irq")) {
         static const char* const nm[] = { "off", "dio1", "stop" };
         uint32_t span = millis() - irq_since_ms;
@@ -3415,6 +3469,22 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
     } else if (!strcmp(k, "rxdelay")) {
         if (!parse_fixed(v, 1, &x) || x < 0 || x > 200) { strcpy(reply, "Error, must be 0-20"); return; }
         more.rxdelay_x10 = x;
+    } else if (!strcmp(k, "radio.rxps")) {
+        int n = !strcmp(v, "off") ? 0 : !strcmp(v, "on") ? 1 : atoi(v);
+        if (n != 0 && n != 1 && n != 16 && n != 32) { strcpy(reply, "Error: off, on, 16 or 32 (sender preamble)"); return; }
+        if (n) {
+            if (dio1_ok != 1) { strcpy(reply, "Error: needs DIO1 on PC15 (polling would wake the radio)"); return; }
+            if (r2_active()) { strcpy(reply, "Error: not while radio2 is on"); return; }
+            uint8_t pre = n == 1 ? base_pre(cfg.sf) : n;
+            if (pre > base_pre(cfg.sf)) { strcpy(reply, "Error: longer than this node's own preamble"); return; }
+            if (!irq_mode) irq_mode = 1;                       // the dio1 gate: no polling
+            rxps_auto = n == 1; rxps_pre = pre;
+        } else rxps_pre = 0;
+        rxps_fail = rxps_rearms = 0;
+        rx_start();
+        if (rxps_pre && !rxps_armed) sprintf(reply, "OK - but continuous RX: a %u-symbol preamble is too short to sleep at SF%u", rxps_pre, cfg.sf);
+        else sprintf(reply, "OK - radio.rxps %s (test build: until reboot)", v);
+        return;
     } else if (!strcmp(k, "radio.irq")) {
         uint8_t m = !strcmp(v, "off") ? 0 : !strcmp(v, "dio1") ? 1 : !strcmp(v, "stop") ? 2 : 0xFF;
         if (m == 0xFF) { strcpy(reply, "Error: off, dio1 or stop"); return; }
@@ -3432,6 +3502,7 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
 #if defined(ARDUINO_ARCH_STM32)
         exti_arm(m == 2);
 #endif
+        if (!m && rxps_pre) { rxps_pre = 0; rx_start(); }      // duty cycling needs the gate
         irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = 0;
         st_wake_dio = st_wake_uart = st_wake_rtc = 0;
         console_until = millis() + 10000;              // keep the console awake to read the reply
@@ -4126,6 +4197,9 @@ void loop(void) {
     txq_service(irq);
 #ifdef SPECTER_XL
     if (r2_active() || r2_apply_at) r2_service(radio.getIrqFlags());
+    // radio.rxps safety net: anything else that touched the radio (a command, a stats read)
+    // may have left it in standby; re-arm every 5 s while nothing is arriving.
+    if (rxps_pre && !activity_at && !header_seen && !dio1_high() && millis() - rxps_at > 5000) { rxps_rearms++; rx_start(); }
 #endif
     noise_floor_sample(irq);
 #ifdef SPECTER_XL

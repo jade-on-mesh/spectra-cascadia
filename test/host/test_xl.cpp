@@ -874,6 +874,35 @@ int main() {
       CHECK(radio.irq_reads > r0, "off: polls every loop again");
       dio1_ok = was; clearq(); }
 
+    // ── radio.rxps: SX1262 RX duty cycling (test build)
+    { int8_t was = dio1_ok;
+      dio1_ok = 0;
+      CHECK(cli("set radio.rxps on").find("Error: needs DIO1") == 0, "rxps: refused without DIO1");
+      dio1_ok = 1; irq_mode = 0;
+      CHECK(cli("set radio.rxps 64").find("Error: off, on, 16 or 32") == 0, "rxps: bad value");
+      int d0 = radio.rx_duty;
+      std::string r = cli("set radio.rxps on");
+      CHECK(r.find("OK - radio.rxps on") == 0 || r.find("OK - but continuous") == 0, "rxps on accepted");
+      CHECK(irq_mode == 1, "rxps: turns on the dio1 gate");
+      if (cfg.sf <= 8) {
+        CHECK(radio.rx_duty > d0 && radio.duty_pre == 32 && rxps_armed, "rxps: duty cycle armed for 32-symbol senders");
+        CHECK(cli("get radio.rxps").find("> on: pre=32 rx=") == 0, "get radio.rxps shows the windows");
+        CHECK(rxps_rx_us > 0 && rxps_sleep_us > rxps_rx_us, "rxps: sleeps longer than it listens at SF<=8");
+        int c0 = radio.rx_cont; noise_floor_sample(0); CHECK(radio.rx_cont == c0, "rxps: no RSSI sampling");
+        // a stray preamble that expires re-arms the duty cycle
+        d0 = radio.rx_duty; activity_at = 0;
+        rx_active(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED); fake_ms += preamble_ms + 1;
+        rx_active(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
+        CHECK(radio.rx_duty > d0 && rxps_rearms > 0, "rxps: re-armed after the activity timeout");
+        CHECK(cli("set radio.rxps 16").find("OK - but continuous") == 0 && !rxps_armed, "rxps 16 at SF<=8: no room to sleep");
+      }
+      cli("set radio.rxps on");
+      CHECK(cli("set radio.irq off").find("OK") == 0 && rxps_pre == 0, "radio.irq off also ends rxps");
+      CHECK(cli("get radio.rxps") == "> off (not saved)", "rxps off");
+      d0 = radio.rx_duty; int c1 = radio.rx_cont; rx_start();
+      CHECK(radio.rx_duty == d0 && radio.rx_cont > c1, "rxps off: continuous RX");
+      dio1_ok = was; irq_mode = 0; }
+
     // ── 1.17.1.2: login attempt limits
     { limiter_on = true; xl_lg_n = 0; xl_lock_until = 0; xl_bad = 0; xl_lock_level = 0;
       Client z; mk_client(z, 77);

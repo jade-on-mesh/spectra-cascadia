@@ -31,7 +31,9 @@ struct SX1262 {
   void setRfSwitchPins(int,int) {}
   void setCRC(int) {}
   uint64_t getTimeOnAir(size_t len) { return (uint64_t)(len * 2000 + 40000); } // ~2ms/byte fake
-  int startReceive(uint32_t,uint32_t,uint32_t,size_t) { return 0; }
+  int rx_cont = 0, rx_duty = 0, duty_pre = 0;
+  int startReceive(uint32_t,uint32_t,uint32_t,size_t) { rx_cont++; return 0; }
+  int16_t startReceiveDutyCycleAuto(uint16_t pre, uint16_t, uint32_t, uint32_t) { rx_duty++; duty_pre = pre; return 0; }
   uint32_t irq = 0;
   int irq_reads = 0;
   uint32_t getIrqFlags() { irq_reads++; return irq | RADIOLIB_SX126X_IRQ_TX_DONE; }
