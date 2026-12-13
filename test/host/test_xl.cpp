@@ -947,6 +947,23 @@ int main() {
         if (q >= 0) txq[q].prof = !cur_prof;
         CHECK(next_due_ms() == INT32_MAX, "test5: a send for the other profile waits for the hop");
         clearq(); }
+      // test6: sleep through a packet once its header is in
+      { clearq(); activity_at = 0; header_seen = false; hdr_latched = false;
+        console_until = fake_ms; uint32_t s0 = st_rx_sleeps;
+        radio.irq = RADIOLIB_SX126X_IRQ_HEADER_VALID; fake_dio1_level = true; loop();
+        CHECK(hdr_latched && header_seen && st_rx_sleeps == s0 + 1, "test6: header latched, flags cleared");
+        fake_dio1_level = false; radio.irq = 0;
+        CHECK(rx_active(0), "test6: the packet still counts as arriving");
+        console_until = fake_ms;
+        CHECK(idle_ok(), "test6: STOP allowed while the packet arrives");
+        { int r0 = radio.irq_reads; uint32_t sw0 = sw_count; loop();
+          CHECK(radio.irq_reads == r0 && sw_count == sw0, "test6: no SPI poll and no hop while latched"); }
+        fake_ms += max_pkt_ms + 1;
+        CHECK(!rx_active(0) && !hdr_latched && !header_seen, "test6: backstop lets go after max_pkt_ms");
+        radio.irq = RADIOLIB_SX126X_IRQ_HEADER_VALID; fake_dio1_level = true; loop(); fake_dio1_level = false; radio.irq = 0;
+        CHECK(hdr_latched, "test6: latched again");
+        rx_start(); CHECK(!hdr_latched, "test6: a fresh receive clears the latch");
+        activity_at = 0; header_seen = false; }
       { uint32_t m0 = sw_max_ok_us, n0 = sw_count; sw_quiet = true; radio_tune(!cur_prof); sw_quiet = false;
         CHECK(sw_max_ok_us == m0 && sw_count == n0 + 1, "test5: hops straight out of STOP aren't timed"); }
       cli("set radio.irq off"); cli("set radio2.battery off"); cli("set radio2 off"); cli("set battery.pin off");

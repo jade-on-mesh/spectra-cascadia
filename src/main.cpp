@@ -49,7 +49,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.2.1-dio1-test5" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.2.1-dio1-test6" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -972,6 +972,11 @@ static bool radio_init(void) {
 // polling), and everything else that touches the radio re-arms it (rxps_rearm).
 static uint8_t  rxps_pre = 0;                  // 0 off, else the sender preamble assumed (symbols)
 static bool     rxps_auto = false;             // "on": follow this node's own preamble (32 at SF5-8, 16 above)
+// test6, radio.irq stop: once a header arrives its flags are cleared so DIO1 drops and the
+// STM32 sleeps through the rest of the packet; DIO1 rises again with RX_DONE. hdr_latched
+// stands in for the cleared HEADER_VALID until then (or max_pkt_ms, the backstop).
+static bool     hdr_latched = false;
+static uint32_t st_rx_sleeps = 0;
 static bool     rxps_armed = false;
 static uint32_t rxps_rx_us = 0, rxps_sleep_us = 0, rxps_fail = 0, rxps_rearms = 0, rxps_at = 0;
 static uint8_t  irq_mode_x(void);
@@ -984,6 +989,7 @@ static void rx_start(void) {
     const RadioLibIrqFlags_t f = RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED);
 #ifdef SPECTER_XL
     rxps_armed = false;
+    hdr_latched = false;                                      // a fresh receive: nothing in flight
     if (rxps_auto && rxps_pre) rxps_pre = base_pre(cfg.sf);  // follows SF changes
     if (rxps_pre && irq_mode_x() && !r2_active()) {
         // the same windows RadioLib picks, kept for "get radio.rxps"
@@ -1151,6 +1157,15 @@ static bool channel_busy(uint32_t irq) {
 // A packet is arriving (preamble or header seen, within its time limits).
 static bool rx_active(uint32_t irq) {
     uint32_t now = millis();
+#ifdef SPECTER_XL
+    if (hdr_latched && !(irq & RADIOLIB_SX126X_IRQ_RX_DONE)) {
+        if (now - activity_at <= max_pkt_ms) return true;     // still arriving (flags were cleared)
+        hdr_latched = false;                                  // no RX_DONE in time: give up on it
+        activity_at = 0; header_seen = false;
+        if (rxps_pre) { rxps_rearms++; rx_start(); }
+        return false;
+    }
+#endif
     bool cleared = true;
     if (irq & RADIOLIB_SX126X_IRQ_HEADER_ERR) {
         radio.clearIrqFlags(IRQ_ACTIVITY_CLEAR);
@@ -3299,10 +3314,10 @@ XL_HI static void handle_get(const char* k, char* reply) {
     else if (!strcmp(k, "radio.irq")) {
         static const char* const nm[] = { "off", "dio1", "stop" };
         uint32_t span = millis() - irq_since_ms;
-        sprintf(reply, "> %s (DIO1 %s, not saved) skip=%lu wake dio1/uart/rtc=%lu/%lu/%lu stop=%lu%% hops=%lu lsi=%luHz",
+        sprintf(reply, "> %s (DIO1 %s, not saved) skip=%lu wake dio1/uart/rtc=%lu/%lu/%lu stop=%lu%% hops=%lu rxsleep=%lu lsi=%luHz",
                 nm[irq_mode], dio1_ok == 1 ? "wired" : "not wired", (unsigned long)st_spi_skip,
                 (unsigned long)st_wake_dio, (unsigned long)st_wake_uart, (unsigned long)st_wake_rtc,
-                (unsigned long)(span ? (uint64_t)st_stop_ms * 100 / span : 0), (unsigned long)st_hops, (unsigned long)lsi_tps * 2);
+                (unsigned long)(span ? (uint64_t)st_stop_ms * 100 / span : 0), (unsigned long)st_hops, (unsigned long)st_rx_sleeps, (unsigned long)lsi_tps * 2);
     }
     else if (!strcmp(k, "radio.watchdog")) {
         if (app.radio_wd_h == 0xFFFF) strcpy(reply, "> off");
@@ -3546,7 +3561,7 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
         exti_arm(m == 2);
 #endif
         if (!m && rxps_pre) { rxps_pre = 0; rx_start(); }      // duty cycling needs the gate
-        irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = st_hops = 0;
+        irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = st_hops = st_rx_sleeps = 0;
         st_wake_dio = st_wake_uart = st_wake_rtc = 0;
         console_until = millis() + 10000;              // keep the console awake to read the reply
         sprintf(reply, "OK - radio.irq %s (test build: until reboot)", v);
@@ -4134,7 +4149,7 @@ static void advert_tick(uint32_t up) {
 #ifdef SPECTER_XL
 // radio.irq stop: nothing to do until DIO1 rises, a console byte starts, or ~200 ms pass.
 static bool idle_ok(void) {
-    if (!rtc_ok || r2_apply_at || activity_at || header_seen) return false;
+    if (!rtc_ok || r2_apply_at || ((activity_at || header_seen) && !hdr_latched)) return false;
     if (r2_active() && dio1_ok != 1) return false;      // radio2 needs DIO1 to sleep between hops
     if (log_on || timers_dirty || tr_apply_at || xl_reboot_at || xl_acl_dirty_at || reboot_pending) return false;
     if ((int32_t)(millis() - console_until) < 0) return false;
@@ -4166,7 +4181,7 @@ static void idle_stop(void) {
     if (dio1_ok == 1 && dio1_high()) { __enable_irq(); __WFI(); return; }   // a flag is still up: plain sleep
     // radio2: sleep until the next hop is due, wake a little early (clock restart), then
     // hop on the RTC's 50 µs ticks rather than SysTick time patched up after STOP.
-    bool hop = r2_active();
+    bool hop = r2_active() && !hdr_latched;                     // never hop away from a packet
     uint32_t hop_at = 0;
     if (hop) {
         uint32_t el = micros() - visit_start_us, v = visit_us[cur_prof];
@@ -4174,6 +4189,10 @@ static void idle_stop(void) {
         hop_at = (uint32_t)((uint64_t)(v - el) * lsi_tps / 1000000);
     }
     int32_t due = next_due_ms();                                // a queued send: wake 1 ms before it
+    if (hdr_latched) {                                          // backstop: the packet's longest airtime
+        int32_t left = (int32_t)(activity_at + max_pkt_ms - millis()) + 2;
+        if (left < due) due = left;
+    }
     if (due < 3) { __enable_irq(); __WFI(); return; }
     uint32_t c0 = rtc_count();
     hop_at += c0;
@@ -4230,7 +4249,7 @@ void loop(void) {
 #ifdef SPECTER_XL
     uint32_t irq;
     // radio.irq: DIO1 low means no flag is set (rx_start maps them all to DIO1)
-    bool gated = irq_mode && dio1_ok == 1 && !activity_at && !header_seen && !dio1_high();
+    bool gated = irq_mode && dio1_ok == 1 && ((!activity_at && !header_seen) || hdr_latched) && !dio1_high();
     if (gated) { irq = 0; st_spi_skip++; }
     else irq = radio.getIrqFlags();
     // A preamble or header without a packet leaves its flag (and so DIO1) up; run the
@@ -4239,6 +4258,14 @@ void loop(void) {
     if (irq_mode && !r2_active() && !(irq & RADIOLIB_SX126X_IRQ_RX_DONE) &&
         (irq & (RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID | RADIOLIB_SX126X_IRQ_HEADER_ERR)))
         rx_active(irq);
+    // test6: a header is in; clear its flags so DIO1 drops and STOP lasts until RX_DONE
+    if (irq_mode == 2 && dio1_ok == 1 && !hdr_latched && (irq & RADIOLIB_SX126X_IRQ_HEADER_VALID) &&
+        !(irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_HEADER_ERR))) {
+        if (!header_seen) { header_seen = true; activity_at = millis(); }
+        radio.clearIrqFlags(IRQ_ACTIVITY_CLEAR);
+        hdr_latched = true; st_rx_sleeps++;
+        irq &= ~(uint32_t)IRQ_ACTIVITY_CLEAR;
+    }
 #else
     uint32_t irq = radio.getIrqFlags();
 #endif
