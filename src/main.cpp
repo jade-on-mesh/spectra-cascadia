@@ -49,7 +49,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.2.1-dio1-test3" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.2.1-dio1-test4" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -1016,7 +1016,7 @@ static uint8_t  irq_mode = 0;              // 0 off, 1 dio1, 2 stop
 static int8_t   dio1_ok = -1;              // -1 not tested, 0 not wired, 1 wired
 static uint8_t  irq_mode_x(void) { return dio1_ok == 1 ? irq_mode : 0; }   // gated on DIO1
 static bool     rtc_ok = false;
-static uint32_t irq_since_ms = 0, st_stop_ms = 0, st_stops = 0, st_spi_skip = 0;
+static uint32_t irq_since_ms = 0, st_stop_ms = 0, st_stops = 0, st_spi_skip = 0, st_hops = 0;
 static volatile uint32_t st_wake_dio = 0, st_wake_uart = 0, st_wake_rtc = 0;
 static volatile uint32_t console_until = 0;
 static uint32_t lsi_tps = 20000;           // RTC ticks per second (LSI/2, calibrated against SysTick)
@@ -1191,7 +1191,14 @@ static uint8_t  sw_test[2];                    // successful hops into each prof
 static uint32_t r2_rxn[2], r2_txn[2];
 static uint32_t r2_apply_at = 0;               // deferred apply after a settings change (reply first)
 
-static bool r2_active(void) { return r2.mode != R2_OFF; }
+// radio2.battery (TEST BUILD, RAM only): radio2 pauses below pause_mv and resumes at
+// resume_mv or above (two readings in a row, 30 s apart), so a solar node relays MediaMesh
+// while it can afford to and saves power (radio.irq stop / radio.rxps) when it can't.
+static bool     r2_paused = false;
+static uint16_t r2b_pause_mv = 0, r2b_resume_mv = 0;
+static uint8_t  r2b_votes = 0;
+static uint32_t r2b_pauses = 0;
+static bool r2_active(void) { return r2.mode != R2_OFF && !r2_paused; }
 static bool prof_tx(uint8_t p) { return p == 0 || r2.mode == R2_RXTX; }
 // radio2.cross: off isolates the profiles; on copies traffic between them; auto copies
 // unless one side is temporary (tempradio) and the other isn't.
@@ -2576,6 +2583,16 @@ static void battery_monitor(uint32_t up) {
 #ifdef SPECTER_XL
     bf_update(last_batt_mv);
     xl_alert_battery(last_batt_mv);
+    if (r2b_pause_mv && r2.mode != R2_OFF && ext.bat_pin && last_batt_mv) {
+        bool want = r2_paused ? last_batt_mv < r2b_resume_mv : last_batt_mv < r2b_pause_mv;
+        if (want != r2_paused) {
+            if (++r2b_votes >= 2) {
+                r2b_votes = 0; r2_paused = want; r2_apply_at = millis();   // retune (radio only, or both)
+                if (want) r2b_pauses++;
+                LOGLN(want ? "battery: radio2 paused" : "battery: radio2 resumed");
+            }
+        } else r2b_votes = 0;
+    }
 #endif
     if (!ext.cut_mv || !last_batt_mv) { low_count = 0; return; }
     if (last_batt_mv < ext.cut_mv) { if (++low_count >= 3) cutoff_shutdown(last_batt_mv); }
@@ -3045,8 +3062,9 @@ static void r2_tuple(char* out) {
 
 XL_HI static void r2_get(const char* k, char* reply) {
     if (!strcmp(k, "radio2")) {
-        if (!r2_active()) { strcpy(reply, "> off"); return; }
+        if (r2.mode == R2_OFF) { strcpy(reply, "> off"); return; }
         strcpy(reply, "> "); r2_tuple(reply + 2);
+        if (r2_paused) strcat(reply, " PAUSED (battery)");
         if (r2.pre && r2.pre < pre_need[1] && r2_ready()) sprintf(reply + strlen(reply), "; WARN recommended preamble: radio2=%u; short override: radio2", pre_need[1]);
         r2_spacing_warn(reply);
     } else if (!strcmp(k, "radio2.cross")) {
@@ -3057,8 +3075,12 @@ XL_HI static void r2_get(const char* k, char* reply) {
         sprintf(reply, "> %s%s", reply_names[r2.reply], r2.reply_force ? " force" : "");
         if ((r2.reply == REPLY_BOTH || r2.reply == REPLY_RADIO2) && r2.mode == R2_RX && !r2.reply_force)
             strcat(reply, " (radio2 can't transmit)");
+    } else if (!strcmp(k, "radio2.battery")) {
+        if (!r2b_pause_mv) strcpy(reply, "> off (not saved)");
+        else sprintf(reply, "> pause<%umV resume>=%umV now=%lumV %s pauses=%lu (not saved)", r2b_pause_mv, r2b_resume_mv,
+                     (unsigned long)last_batt_mv, r2_paused ? "PAUSED" : "relaying", (unsigned long)r2b_pauses);
     } else if (!r2_active()) {
-        strcpy(reply, "> off");
+        strcpy(reply, r2_paused ? "> PAUSED (battery): radio only" : "> off");
     } else if (!strcmp(k, "radio2.status")) {
         sprintf(reply, "> mode=%s rx=%lu,%lu tx=%lu,%lu switches=%lu fail=%lu max=%luus switch=%luus pre=%u,%u test=%u/4,%u/4 %s",
                 r2_modes[r2.mode], (unsigned long)r2_rxn[0], (unsigned long)r2_rxn[1], (unsigned long)r2_txn[0], (unsigned long)r2_txn[1],
@@ -3272,10 +3294,10 @@ XL_HI static void handle_get(const char* k, char* reply) {
     else if (!strcmp(k, "radio.irq")) {
         static const char* const nm[] = { "off", "dio1", "stop" };
         uint32_t span = millis() - irq_since_ms;
-        sprintf(reply, "> %s (DIO1 %s, not saved) skip=%lu wake dio1/uart/rtc=%lu/%lu/%lu stop=%lu%% lsi=%luHz",
+        sprintf(reply, "> %s (DIO1 %s, not saved) skip=%lu wake dio1/uart/rtc=%lu/%lu/%lu stop=%lu%% hops=%lu lsi=%luHz",
                 nm[irq_mode], dio1_ok == 1 ? "wired" : "not wired", (unsigned long)st_spi_skip,
                 (unsigned long)st_wake_dio, (unsigned long)st_wake_uart, (unsigned long)st_wake_rtc,
-                (unsigned long)(span ? (uint64_t)st_stop_ms * 100 / span : 0), (unsigned long)lsi_tps * 2);
+                (unsigned long)(span ? (uint64_t)st_stop_ms * 100 / span : 0), (unsigned long)st_hops, (unsigned long)lsi_tps * 2);
     }
     else if (!strcmp(k, "radio.watchdog")) {
         if (app.radio_wd_h == 0xFFFF) strcpy(reply, "> off");
@@ -3469,6 +3491,22 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
     } else if (!strcmp(k, "rxdelay")) {
         if (!parse_fixed(v, 1, &x) || x < 0 || x > 200) { strcpy(reply, "Error, must be 0-20"); return; }
         more.rxdelay_x10 = x;
+    } else if (!strcmp(k, "radio2.battery")) {
+        if (!strcmp(v, "off")) {
+            r2b_pause_mv = r2b_resume_mv = 0;
+            if (r2_paused) { r2_paused = false; r2_apply_at = millis(); }
+            strcpy(reply, "OK - radio2.battery off");
+            return;
+        }
+        unsigned a = 0, b = 0;
+        if (sscanf(v, "%u %u", &a, &b) != 2 || a < 3000 || a > 4300 || b < a + 50 || b > 4400) {
+            strcpy(reply, "Error: radio2.battery <pause mV> <resume mV>, e.g. 3600 3900 (resume at least 50 above)");
+            return;
+        }
+        if (!ext.bat_pin) { strcpy(reply, "Error: needs battery.pin (VDD doesn't show the battery)"); return; }
+        r2b_pause_mv = a; r2b_resume_mv = b; r2b_votes = 0;
+        sprintf(reply, "OK - radio2 pauses below %umV, resumes at %umV (test build: until reboot)", a, b);
+        return;
     } else if (!strcmp(k, "radio.rxps")) {
         int n = !strcmp(v, "off") ? 0 : !strcmp(v, "on") ? 1 : atoi(v);
         if (n != 0 && n != 1 && n != 16 && n != 32) { strcpy(reply, "Error: off, on, 16 or 32 (sender preamble)"); return; }
@@ -3503,7 +3541,7 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
         exti_arm(m == 2);
 #endif
         if (!m && rxps_pre) { rxps_pre = 0; rx_start(); }      // duty cycling needs the gate
-        irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = 0;
+        irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = st_hops = 0;
         st_wake_dio = st_wake_uart = st_wake_rtc = 0;
         console_until = millis() + 10000;              // keep the console awake to read the reply
         sprintf(reply, "OK - radio.irq %s (test build: until reboot)", v);
@@ -4091,7 +4129,8 @@ static void advert_tick(uint32_t up) {
 #ifdef SPECTER_XL
 // radio.irq stop: nothing to do until DIO1 rises, a console byte starts, or ~200 ms pass.
 static bool idle_ok(void) {
-    if (!rtc_ok || r2_active() || r2_apply_at || activity_at || header_seen) return false;
+    if (!rtc_ok || r2_apply_at || activity_at || header_seen) return false;
+    if (r2_active() && dio1_ok != 1) return false;      // radio2 needs DIO1 to sleep between hops
     if (log_on || timers_dirty || tr_apply_at || xl_reboot_at || xl_acl_dirty_at || reboot_pending) return false;
     if ((int32_t)(millis() - console_until) < 0) return false;
     for (int i = 0; i < TXQ_SIZE; i++) if (txq[i].used) return false;
@@ -4104,13 +4143,23 @@ static void idle_stop(void) {
     if (adc_ready) { ADC1->CR2 = 0; adc_ready = false; }      // ADC and temp sensor off until the next reading
     __disable_irq();
     if (dio1_ok == 1 && dio1_high()) { __enable_irq(); __WFI(); return; }   // a flag is still up: plain sleep
+    // radio2: sleep until the next hop is due, wake a little early (clock restart), then
+    // hop on the RTC's 50 µs ticks rather than SysTick time patched up after STOP.
+    bool hop = r2_active();
+    uint32_t hop_at = 0;
+    if (hop) {
+        uint32_t el = micros() - visit_start_us, v = visit_us[cur_prof];
+        if (el + 1500 >= v) { __enable_irq(); __WFI(); return; }       // too close to bother
+        hop_at = (uint32_t)((uint64_t)(v - el) * lsi_tps / 1000000);
+    }
     uint32_t c0 = rtc_count();
+    hop_at += c0;
     rtc_cfg(true);
     // With DIO1 the alarm is only for timers (~200 ms). Without it the alarm is the radio
     // poll too: a third of the preamble time (5–50 ms), so a packet's flags are always seen
     // long before the next packet could overwrite the SX1262's buffer.
     uint32_t nap = dio1_ok == 1 ? 200 : preamble_ms / 3 < 5 ? 5 : preamble_ms / 3 > 50 ? 50 : preamble_ms / 3;
-    uint32_t a = c0 + lsi_tps * nap / 1000;
+    uint32_t a = hop ? hop_at - lsi_tps / 2500 : c0 + lsi_tps * nap / 1000;   // hop: 400 µs early
     RTC->ALRH = a >> 16; RTC->ALRL = a & 0xFFFF;
     rtc_cfg(false);
     RTC->CRL &= ~RTC_CRL_ALRF; EXTI->PR = EXTI_PR_PR17;
@@ -4133,6 +4182,11 @@ static void idle_stop(void) {
     st_stop_ms += slept; st_stops++;
     SysTick->CTRL |= SysTick_CTRL_TICKINT_Msk;
     __enable_irq();                                             // the waking ISR runs here
+    if (hop && (pr & EXTI_PR_PR17) && !(pr & EXTI_PR_PR15) && !dio1_high()) {
+        while ((int32_t)(rtc_count() - hop_at) < 0) {}          // ≤400 µs to the exact hop time
+        radio_tune(!cur_prof);
+        st_hops++;
+    }
 #else
     (void)idle_ok();
 #endif
@@ -4147,11 +4201,13 @@ void loop(void) {
 #ifdef SPECTER_XL
     uint32_t irq;
     // radio.irq: DIO1 low means no flag is set (rx_start maps them all to DIO1)
-    if (irq_mode && dio1_ok == 1 && !r2_active() && !activity_at && !header_seen && !dio1_high()) { irq = 0; st_spi_skip++; }
+    bool gated = irq_mode && dio1_ok == 1 && !activity_at && !header_seen && !dio1_high();
+    if (gated) { irq = 0; st_spi_skip++; }
     else irq = radio.getIrqFlags();
     // A preamble or header without a packet leaves its flag (and so DIO1) up; run the
     // usual time limits on it so DIO1 drops again and the gate/STOP can resume.
-    if (irq_mode && !(irq & RADIOLIB_SX126X_IRQ_RX_DONE) &&
+    // (radio2's scheduler does this itself.)
+    if (irq_mode && !r2_active() && !(irq & RADIOLIB_SX126X_IRQ_RX_DONE) &&
         (irq & (RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID | RADIOLIB_SX126X_IRQ_HEADER_ERR)))
         rx_active(irq);
 #else
@@ -4196,7 +4252,7 @@ void loop(void) {
     rt_service();
     txq_service(irq);
 #ifdef SPECTER_XL
-    if (r2_active() || r2_apply_at) r2_service(radio.getIrqFlags());
+    if (r2_active() || r2_apply_at) r2_service(gated ? 0 : radio.getIrqFlags());
     // radio.rxps safety net: anything else that touched the radio (a command, a stats read)
     // may have left it in standby; re-arm every 5 s while nothing is arriving.
     if (rxps_pre && !activity_at && !header_seen && !dio1_high() && millis() - rxps_at > 5000) { rxps_rearms++; rx_start(); }
