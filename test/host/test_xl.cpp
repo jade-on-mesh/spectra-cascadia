@@ -838,6 +838,12 @@ int main() {
     { int8_t was = dio1_ok;
       dio1_ok = 0;
       CHECK(cli("set radio.irq dio1").find("Error: DIO1 isn't wired") == 0, "radio.irq: refused when the self-test failed");
+      CHECK(cli("set radio.irq stop").find("OK - radio.irq stop") == 0, "radio.irq stop works without DIO1");
+      console_until = fake_ms; reboot_pending = false; clearq(); activity_at = 0; header_seen = false;
+      for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+      CHECK(idle_ok(), "stop without DIO1: idles");
+      { int r0 = radio.irq_reads; loop(); CHECK(radio.irq_reads > r0, "stop without DIO1: polls the radio on every wake"); }
+      cli("set radio.irq off");
       CHECK(cli("get radio.irq").find("> off (DIO1 not wired") == 0, "radio.irq: off on an unwired board");
       dio1_ok = 1;
       CHECK(cli("set radio.irq banana") == "Error: off, dio1 or stop", "radio.irq: bad value");

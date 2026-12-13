@@ -49,7 +49,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.2.1-dio1-test1" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.2.1-dio1-test2" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -1016,8 +1016,31 @@ static bool dio1_selftest_hw(void) {
     return lo && hi && !dio1_high();
 }
 
-static void isr_dio1(void) {}                     // only here to wake the core; idle_stop counts wakes
-static void isr_uart(void) { console_until = millis() + 10000; }
+// EXTI by registers: HAL_EXTI_MODULE_DISABLED turns attachInterrupt() into a no-op (test1's bug).
+// Line 15 ← PC15 (DIO1, rising), line 10 ← PA10 (console RX start bit, falling). Masked
+// except in radio.irq stop; idle_stop counts which line woke it.
+static void exti_setup(void) {
+    RCC->APB2ENR |= RCC_APB2ENR_AFIOEN;
+    AFIO->EXTICR[2] &= ~(0xFUL << 8);                              // EXTI10 = port A
+    AFIO->EXTICR[3] = (AFIO->EXTICR[3] & ~(0xFUL << 12)) | (0x2UL << 12);   // EXTI15 = port C
+    EXTI->RTSR |= EXTI_RTSR_TR15; EXTI->FTSR &= ~EXTI_FTSR_TR15;
+    EXTI->FTSR |= EXTI_FTSR_TR10; EXTI->RTSR &= ~EXTI_RTSR_TR10;
+    EXTI->IMR &= ~(EXTI_IMR_MR15 | EXTI_IMR_MR10);
+    EXTI->PR = EXTI_PR_PR15 | EXTI_PR_PR10;
+    GPIOA->CRH = (GPIOA->CRH & ~(0xFUL << 8)) | (0x8UL << 8);     // PA10: input with pull-up
+    GPIOA->BSRR = 1U << 10;                                         // (an unpowered CH340 can't float it)
+    NVIC_SetPriority(EXTI15_10_IRQn, 3); NVIC_EnableIRQ(EXTI15_10_IRQn);
+}
+static void exti_arm(bool stop) {
+    EXTI->PR = EXTI_PR_PR15 | EXTI_PR_PR10;
+    uint32_t m = (stop ? EXTI_IMR_MR10 : 0) | (stop && dio1_ok == 1 ? EXTI_IMR_MR15 : 0);
+    EXTI->IMR = (EXTI->IMR & ~(EXTI_IMR_MR15 | EXTI_IMR_MR10)) | m;
+}
+extern "C" void EXTI15_10_IRQHandler(void) {
+    uint32_t pr = EXTI->PR & (EXTI_PR_PR15 | EXTI_PR_PR10);
+    EXTI->PR = pr;
+    if (pr & EXTI_PR_PR10) console_until = millis() + 10000;     // someone is typing: stay awake
+}
 extern "C" void RTC_Alarm_IRQHandler(void) {
     RTC->CRL &= ~RTC_CRL_ALRF;
     EXTI->PR = EXTI_PR_PR17;
@@ -3395,7 +3418,7 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
     } else if (!strcmp(k, "radio.irq")) {
         uint8_t m = !strcmp(v, "off") ? 0 : !strcmp(v, "dio1") ? 1 : !strcmp(v, "stop") ? 2 : 0xFF;
         if (m == 0xFF) { strcpy(reply, "Error: off, dio1 or stop"); return; }
-        if (m && dio1_ok != 1) { strcpy(reply, "Error: DIO1 isn't wired to PC15 on this board; staying on polling"); return; }
+        if (m == 1 && dio1_ok != 1) { strcpy(reply, "Error: DIO1 isn't wired to PC15 on this board; stop works without it"); return; }
 #if defined(ARDUINO_ARCH_STM32)
         if (m == 2 && !rtc_ok) {
             rtc_ok = rtc_init();
@@ -3406,6 +3429,9 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
         if (m == 2) rtc_ok = true;
 #endif
         irq_mode = m;
+#if defined(ARDUINO_ARCH_STM32)
+        exti_arm(m == 2);
+#endif
         irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = 0;
         st_wake_dio = st_wake_uart = st_wake_rtc = 0;
         console_until = millis() + 10000;              // keep the console awake to read the reply
@@ -3919,14 +3945,9 @@ void setup(void) {
 #ifdef SPECTER_XL
     dio1_ok = dio1_selftest() ? 1 : 0;
 #if defined(ARDUINO_ARCH_STM32)
-    if (dio1_ok) {
-        attachInterrupt(digitalPinToInterrupt(PIN_DIO1_IRQ), isr_dio1, RISING);
-        attachInterrupt(digitalPinToInterrupt(PA10), isr_uart, FALLING);
-        GPIOA->CRH = (GPIOA->CRH & ~(0xFUL << 8)) | (0x8UL << 8);   // PA10: input with pull-up
-        GPIOA->BSRR = 1U << 10;                                     // (an unpowered CH340 can't float it)
-    }
+    exti_setup();
 #endif
-    Serial1.println(dio1_ok ? "DIO1: wired to PC15 (radio.irq dio1|stop available)" : "DIO1: not wired, polling the radio");
+    Serial1.println(dio1_ok ? "DIO1: wired to PC15 (radio.irq dio1|stop available)" : "DIO1: not wired (radio.irq stop available, polling)");
 #endif
 
     if (!have_cfg) {
@@ -3999,7 +4020,7 @@ static void advert_tick(uint32_t up) {
 #ifdef SPECTER_XL
 // radio.irq stop: nothing to do until DIO1 rises, a console byte starts, or ~200 ms pass.
 static bool idle_ok(void) {
-    if (dio1_ok != 1 || !rtc_ok || r2_active() || r2_apply_at || activity_at || header_seen) return false;
+    if (!rtc_ok || r2_active() || r2_apply_at || activity_at || header_seen) return false;
     if (log_on || timers_dirty || tr_apply_at || xl_reboot_at || xl_acl_dirty_at || reboot_pending) return false;
     if ((int32_t)(millis() - console_until) < 0) return false;
     for (int i = 0; i < TXQ_SIZE; i++) if (txq[i].used) return false;
@@ -4011,10 +4032,14 @@ static void idle_stop(void) {
     if (!idle_ok() || !(USART1->SR & USART_SR_TC)) { __WFI(); return; }
     if (adc_ready) { ADC1->CR2 = 0; adc_ready = false; }      // ADC and temp sensor off until the next reading
     __disable_irq();
-    if (dio1_high()) { __enable_irq(); __WFI(); return; }      // a flag is still up: plain sleep
+    if (dio1_ok == 1 && dio1_high()) { __enable_irq(); __WFI(); return; }   // a flag is still up: plain sleep
     uint32_t c0 = rtc_count();
     rtc_cfg(true);
-    uint32_t a = c0 + lsi_tps / 5;                              // ~200 ms
+    // With DIO1 the alarm is only for timers (~200 ms). Without it the alarm is the radio
+    // poll too: a third of the preamble time (5–50 ms), so a packet's flags are always seen
+    // long before the next packet could overwrite the SX1262's buffer.
+    uint32_t nap = dio1_ok == 1 ? 200 : preamble_ms / 3 < 5 ? 5 : preamble_ms / 3 > 50 ? 50 : preamble_ms / 3;
+    uint32_t a = c0 + lsi_tps * nap / 1000;
     RTC->ALRH = a >> 16; RTC->ALRL = a & 0xFFFF;
     rtc_cfg(false);
     RTC->CRL &= ~RTC_CRL_ALRF; EXTI->PR = EXTI_PR_PR17;
@@ -4031,10 +4056,10 @@ static void idle_stop(void) {
     else if (pr & EXTI_PR_PR17) st_wake_rtc++;
     static uint32_t frac = 0;                                   // tick remainder ×1000
     uint64_t t = (uint64_t)(rtc_count() - c0) * 1000 + frac;
-    uint32_t ms = (uint32_t)(t / lsi_tps);
+    uint32_t slept = (uint32_t)(t / lsi_tps);
     frac = (uint32_t)(t % lsi_tps);
-    uwTick += ms;
-    st_stop_ms += ms; st_stops++;
+    uwTick += slept;
+    st_stop_ms += slept; st_stops++;
     SysTick->CTRL |= SysTick_CTRL_TICKINT_Msk;
     __enable_irq();                                             // the waking ISR runs here
 #else
