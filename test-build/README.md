@@ -1,6 +1,6 @@
 # v1.19.0.2.1-dio1-test3
 
-**test3** adds `radio.rxps` (RX duty cycling, below). **test2** fixed test1's dead GPIO wakes (the build disables HAL EXTI, which made `attachInterrupt()` a no-op): EXTI is now set up by registers, so DIO1 and the console wake the chip and USB works in `stop`. `stop` also works on boards without DIO1: the RTC alarm then polls the radio every 5–50 ms (a third of the preamble time).
+**test3** adds `radio.rxps` (RX duty cycling, below); the test2 files are kept for the DIO1/`stop` round without it. **test2** fixed test1's dead GPIO wakes (the build disables HAL EXTI, which made `attachInterrupt()` a no-op): EXTI is now set up by registers, so DIO1 and the console wake the chip and USB works in `stop`. `stop` also works on boards without DIO1: the RTC alarm then polls the radio every 5–50 ms (a third of the preamble time).
 
 **Test build for [issue #1](https://github.com/jade-on-mesh/spectra-cascadia/issues/1): DIO1 on PC15.** XL (128 KB) only, not for general use. Based on v1.19.0.2.1; source on the [`dio1-irq-test`](https://github.com/jade-on-mesh/spectra-cascadia/tree/dio1-irq-test) branch.
 
