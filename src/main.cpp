@@ -49,7 +49,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.2.2" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.2.3" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -1204,6 +1204,24 @@ static uint16_t pre_eff[2], pre_need[2];       // preambles in use / uncapped re
 static uint32_t sym_us[2], visit_us[2], visit_start_us = 0;
 static bool     sw_quiet = false;              // radio.irq stop: this hop's time isn't a fair sample
 static uint32_t sw_count = 0, sw_fail = 0, sw_max_us = 0, sw_max_ok_us = 0;
+// Switch-time sizing: the self-test (first 4 hops each way) takes the largest hop as before;
+// after that sw_max_ok_us follows the 95th percentile of the last 64 hops, so one slow hop
+// (an interrupt, a flash write) no longer lengthens the preambles for the rest of the boot.
+static void r2_timing(void);
+#define SW_HIST 64
+static uint16_t sw_hist[SW_HIST];
+static uint8_t  sw_hist_n = 0;
+static void sw_sample(uint32_t dt) {
+    sw_hist[sw_hist_n++ % SW_HIST] = dt > 0xFFFF ? 0xFFFF : (uint16_t)dt;
+    if (sw_hist_n % SW_HIST) return;                       // re-size once per 64 hops
+    sw_hist_n = SW_HIST;                                   // (stays full; wraps the index)
+    uint16_t top[4] = { 0, 0, 0, 0 };                      // the 4 largest = the 95th percentile of 64
+    for (int i = 0; i < SW_HIST; i++) {
+        uint16_t v = sw_hist[i];
+        for (int k = 0; k < 4; k++) if (v > top[k]) { for (int m = 3; m > k; m--) top[m] = top[m - 1]; top[k] = v; break; }
+    }
+    if (top[3] != sw_max_ok_us) { sw_max_ok_us = top[3]; r2_timing(); }
+}
 static uint8_t  sw_test[2];                    // successful hops into each profile since the pair changed
 static uint32_t r2_rxn[2], r2_txn[2];
 static uint32_t r2_apply_at = 0;               // deferred apply after a settings change (reply first)
@@ -1253,8 +1271,10 @@ static bool radio_tune(uint8_t p) {
     radio.standby();
     int st = radio.setFrequency(prof_freq(p) / 1000.0f, true);      // same band: no image recalibration
     if (!st) st = radio.setBandwidth(prof_bw(p) / 1000.0f);
-    if (!st) st = radio.setSpreadingFactor(prof_sf(p));
-    if (!st) st = radio.setCodingRate(prof_cr(p));
+    // each RadioLib setter is a packet-type read plus a full modulation write: skip the ones
+    // the two profiles share (MediaMesh and the US preset are both SF7, 4/5)
+    if (!st && prof_sf(p) != prof_sf(cur_prof)) st = radio.setSpreadingFactor(prof_sf(p));
+    if (!st && prof_cr(p) != prof_cr(cur_prof)) st = radio.setCodingRate(prof_cr(p));
     if (!st) st = radio.setPreambleLength(pre_eff[p]);
     activity_at = 0; header_seen = false;
     if (st) {                                                         // back to what we had
@@ -1277,7 +1297,10 @@ static bool radio_tune(uint8_t p) {
     if (cur_prof != p && sw_test[p] < 4) sw_test[p]++;
     cur_prof = p;
     prof_windows(p);
-    if (!sw_quiet && dt > sw_max_ok_us) { sw_max_ok_us = dt; r2_timing(); }   // a slower hop lengthens preambles
+    if (!sw_quiet) {
+        if (!r2_ready()) { if (dt > sw_max_ok_us) { sw_max_ok_us = dt; r2_timing(); } }   // self-test: largest hop
+        else sw_sample(dt);                                                               // then: 95th percentile
+    }
     visit_start_us = micros();
     return true;
 }
@@ -1285,7 +1308,7 @@ static bool radio_tune(uint8_t p) {
 // Profile pair changed (or radio re-initialised): measure switching again from scratch.
 static void r2_reset(void) {
     sw_test[0] = sw_test[1] = 0;
-    sw_max_ok_us = 0;
+    sw_max_ok_us = 0; sw_hist_n = 0;
     r2_timing();
     cur_prof = 0;
     radio.setPreambleLength(pre_eff[0]);
@@ -3664,8 +3687,15 @@ XL_HI static void handle_command(char* cmd, char* reply) {
         else strcpy(reply, pw_names[ext.power > 2 ? 0 : ext.power]);
     } else if (!strcmp(cmd, "stats-core")) {
         int q = 0; for (int i = 0; i < TXQ_SIZE; i++) q += txq[i].used;
+#ifdef SPECTER_XL
+        uint32_t span = millis() - irq_since_ms;
+        sprintf(reply, "{\"battery_mv\":%lu,\"uptime_secs\":%lu,\"errors\":0,\"queue_len\":%d,\"radio_irq\":%u,\"stop_pct\":%lu,\"rxsleep\":%lu}",
+                (unsigned long)battery_mv(), (unsigned long)uptime_s(), q, irq_mode,
+                (unsigned long)(irq_mode == 2 && span ? (uint64_t)st_stop_ms * 100 / span : 0), (unsigned long)st_rx_sleeps);
+#else
         sprintf(reply, "{\"battery_mv\":%lu,\"uptime_secs\":%lu,\"errors\":0,\"queue_len\":%d}",
                 (unsigned long)battery_mv(), (unsigned long)uptime_s(), q);
+#endif
     } else if (!strcmp(cmd, "stats-radio")) {
         char sn[12];
         sprintf(reply, "{\"noise_floor\":%d,\"last_rssi\":%d,\"last_snr\":%s,\"tx_air_secs\":%lu,\"rx_air_secs\":%lu}",
@@ -3948,7 +3978,10 @@ void setup(void) {
             }
         }
     }
-    radio_p = new Radio(new Module(PIN_NSS, PIN_DIO1, PIN_NRST, PIN_BUSY, SPI));
+    // 8 MHz SPI (RadioLib's default is 2 MHz; the SX1262 takes up to 16): every radio2 hop and
+    // every poll is a run of short SPI commands. The F103 gives 8 MHz at 16 and 64 MHz cores
+    // and 4 MHz under powersaving deep.
+    radio_p = new Radio(new Module(PIN_NSS, PIN_DIO1, PIN_NRST, PIN_BUSY, SPI, SPISettings(8000000, MSBFIRST, SPI_MODE0)));
 #endif
     IWatchdog.begin(8000000);
 
@@ -4002,6 +4035,7 @@ void setup(void) {
     if (cal.magic != CAL_MAGIC || cal.check != cal_checksum(cal)) {
         memset(&cal, 0, sizeof(cal));                 // VREFINT 1200 mV, no offsets
         cal.magic = CAL_MAGIC;
+        cal.irq = 2;                                  // new installs: radio.irq stop (upgrades keep theirs)
     }
     memcpy(&ro, (const void*)RO_ADDR, sizeof(ro));
     if (ro.magic != RO_MAGIC || ro.check != ro_checksum(ro)) {
@@ -4057,7 +4091,8 @@ void setup(void) {
         if (irq_mode) {
             static const char* const nm[] = { "off", "dio1", "stop" };
             Serial1.print("Power: radio.irq "); Serial1.print(nm[irq_mode]);
-            Serial1.println(rxps_pre ? ", radio.rxps on" : "");
+            Serial1.print(rxps_pre ? ", radio.rxps on" : "");
+            Serial1.println(irq_mode == 2 ? " (press Enter once before typing)" : "");
         }
     }
 #endif

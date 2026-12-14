@@ -953,6 +953,16 @@ int main() {
         CHECK(hdr_latched, "test6: latched again");
         rx_start(); CHECK(!hdr_latched, "test6: a fresh receive clears the latch");
         activity_at = 0; header_seen = false; }
+      // 1.19.0.2.3: switch time follows the 95th percentile of the last 64 hops, not the single slowest
+      { sw_test[0] = sw_test[1] = 4; sw_hist_n = 0; sw_max_ok_us = 3500;
+        for (int i = 0; i < 64; i++) sw_sample(i == 10 ? 9000 : 2000 + (i % 8) * 10);   // one 9 ms outlier
+        CHECK(sw_max_ok_us >= 2000 && sw_max_ok_us < 2100, "percentile: one slow hop doesn't size the preambles");
+        for (int i = 0; i < 64; i++) sw_sample(i % 16 == 0 ? 3000 : 2000);              // 4 slow hops in 64
+        CHECK(sw_max_ok_us == 3000, "percentile: a slow hop every 16 does");
+        uint16_t pre1 = pre_eff[1];
+        CHECK(pre1 >= 32, "percentile: preambles re-sized");
+        CHECK(cli("stats-core").find("\"radio_irq\":") != std::string::npos && cli("stats-core").find("\"stop_pct\":") != std::string::npos,
+              "stats-core reports power saving"); }
       { uint32_t m0 = sw_max_ok_us, n0 = sw_count; sw_quiet = true; radio_tune(!cur_prof); sw_quiet = false;
         CHECK(sw_max_ok_us == m0 && sw_count == n0 + 1, "test5: hops straight out of STOP aren't timed"); }
       cli("set radio.irq off"); cli("set radio2 off");

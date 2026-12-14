@@ -23,7 +23,14 @@ typedef uint32_t RadioLibIrqFlags_t;
 #define RADIOLIB_SX126X_IRQ_RX_DONE 0x2
 #define RADIOLIB_SX126X_IRQ_TX_DONE 0x1
 #define RADIOLIB_SX126X_CMD_GET_RSSI_INST 0x15
-struct Module { Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&) {} uint8_t crc_reg = 0x10; uint8_t SPIreadRegister(uint32_t) { return crc_reg; } int16_t SPIreadStream(uint16_t, uint8_t* d, size_t) { *d = 220; return 0; } };
+#ifndef MSBFIRST
+#define MSBFIRST 1
+#endif
+#ifndef SPI_MODE0
+#define SPI_MODE0 0
+#endif
+struct SPISettings { SPISettings(uint32_t, int, int) {} };
+struct Module { Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&) {} Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&,SPISettings) {} uint8_t crc_reg = 0x10; uint8_t SPIreadRegister(uint32_t) { return crc_reg; } int16_t SPIreadStream(uint16_t, uint8_t* d, size_t) { *d = 220; return 0; } };
 struct SX1262 {
   Module* m;
   SX1262(Module* mm) : m(mm) {}

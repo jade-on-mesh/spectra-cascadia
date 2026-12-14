@@ -9,9 +9,21 @@ base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
 
-## [Unreleased]
+## [1.19.0.2.3] - 2026-12-14
+
+XL only; the standard image is unchanged apart from the version.
+
+### Changed (XL)
+- New installs start with `radio.irq stop` (the boot banner says to press Enter once before typing). Nodes
+  upgraded from earlier versions keep their saved setting
+- Faster radio2 hops: the radio's SPI runs at 8 MHz instead of RadioLib's 2 MHz (4 MHz under `powersaving deep`),
+  and the spreading factor and coding rate aren't re-sent when both profiles share them. Shorter hops mean more
+  listening time per cycle, shorter MediaMesh preambles and less time awake
+- radio2 sizes its preambles from the 95th percentile of the last 64 hops (after the self-test, which still takes
+  the largest hop) instead of the slowest hop since boot, so the MediaMesh preamble no longer varies between boots
 
 ### Added (XL)
+- `stats-core` reports `radio_irq`, `stop_pct` and `rxsleep`
 - `get radio.irq` shows `console=`: the share of time the chip was kept awake because someone was typing (the
   console stays awake 30 s after each keystroke), so a low `stop=` right after enabling it isn't mistaken for a
   failure to sleep ([issue #1](https://github.com/jade-on-mesh/spectra-cascadia/issues/1#issuecomment-7687337848))

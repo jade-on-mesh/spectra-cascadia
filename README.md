@@ -45,7 +45,8 @@ to **PC15** (there's a "DIO1" silkscreen next to it); thanks to evranch for find
 At boot the firmware runs a quick CAD and checks that PC15 follows DIO1, then prints
 `DIO1: wired to PC15` or `DIO1: not wired`.
 
-**`set radio.irq off|dio1|stop`** (saved; default `off`):
+**`set radio.irq off|dio1|stop`** (saved; `stop` on new installs from 1.19.0.2.3, while
+nodes upgraded from earlier versions keep their setting, `off` unless changed):
 
 - `off`: as before, polls the radio every loop.
 - `dio1`: skips the SPI poll while DIO1 is low (needs DIO1). Small saving.
@@ -75,6 +76,13 @@ re-arms itself after anything else touches the radio. Senders older than MeshCor
 the console (`console=`: right after typing, a low `stop=` is just this), radio2 `hops=` and
 packets slept through (`rxsleep=`); `get radio.rxps` shows the windows. Leave the console
 alone for a few minutes before judging `stop=`.
+
+**1.19.0.2.3.** radio2 hops are faster: the radio's SPI runs at 8 MHz instead of RadioLib's
+2 MHz (4 MHz under `powersaving deep`), and settings the two profiles share (SF, coding rate)
+aren't re-sent on each hop. radio2 now sizes its preambles from the 95th percentile of its last
+64 hops instead of the single slowest one, so one slow hop no longer lengthens them for the rest
+of the boot. `stats-core` adds `radio_irq`, `stop_pct` and `rxsleep`, so a node's power saving
+can be checked remotely.
 
 **Measured.** evranch, DX-PJ26-V1.2 on a 3.3 V bench supply: 11.3 mA (`powersaving
 deep`) → **7.7 mA** in `stop`; 6.3 mA with the red power LED removed; 4.7 mA with the
