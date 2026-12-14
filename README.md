@@ -37,6 +37,54 @@ included: private (`$`) regions.
 reference, journal wear/rollover, serial CLI, settings persistence). **Not yet RF-tested on hardware.** Test on the bench
 next to a known-good MeshCore repeater before deploying.
 
+### 1.19.0.2.2: deep sleep between packets, RX duty cycling (XL, [issue #1](https://github.com/jade-on-mesh/spectra-cascadia/issues/1))
+
+The stock firmware wakes every millisecond to ask the SX1262 over SPI whether anything
+happened, so the STM32 never sleeps deeply. DX-PJ26-**V1.2** boards wire the radio's DIO1
+to **PC15** (there's a "DIO1" silkscreen next to it); thanks to evranch for finding it.
+At boot the firmware runs a quick CAD and checks that PC15 follows DIO1, then prints
+`DIO1: wired to PC15` or `DIO1: not wired`.
+
+**`set radio.irq off|dio1|stop`** (saved; default `off`):
+
+- `off`: as before, polls the radio every loop.
+- `dio1`: skips the SPI poll while DIO1 is low (needs DIO1). Small saving.
+- `stop`: the STM32 goes into **STOP mode** whenever it can. It wakes on DIO1 (a packet
+  starting or finishing), on the console's RX pin, or on an RTC alarm (from the internal
+  LSI, calibrated against SysTick) for timers, queued repeats and radio2 hops. It sleeps
+  while a repeat waits in the transmit queue and through each received packet (DIO1 rises
+  again at RX_DONE), and powers the ADC down between battery readings. With radio2 on, it
+  sleeps between profile hops and makes each hop on the RTC's 50 µs ticks. Works on boards
+  without DIO1 too (the RTC then polls the radio every 5–50 ms), but radio2 needs DIO1 to
+  sleep.
+
+In `stop`, **the first character you type only wakes the chip: press Enter once first.**
+The console then stays awake for 30 s after the last keystroke. The MediaMesh Flasher
+sends two Enters before `bootloader`, so USB updates work on a sleeping node.
+
+**`set radio.rxps off|on|16|32`** (saved, needs DIO1): the SX1262 sleeps between
+listening windows sized so a sender's preamble always overlaps one (RadioLib
+`startReceiveDutyCycleAuto`). `on` assumes senders use this node's own preamble (32
+symbols at SF5–8): at SF7 / 62.5 kHz it listens 18.4 ms and sleeps 32.8 ms. `16`/`32` set
+the sender preamble; 16 at SF7–8 leaves no room to sleep. It turns on the `dio1` gate,
+waits while radio2 is on, skips noise-floor sampling and the `int.thresh` RSSI check, and
+re-arms itself after anything else touches the radio. Senders older than MeshCore 1.16
+(16-symbol preambles at SF7–8) may be missed.
+
+`get radio.irq` shows wakes by source, the time stopped (`stop=`), radio2 `hops=` and
+packets slept through (`rxsleep=`); `get radio.rxps` shows the windows.
+
+**Measured.** evranch, DX-PJ26-V1.2 on a 3.3 V bench supply: 11.3 mA (`powersaving
+deep`) → **7.7 mA** in `stop`; 6.3 mA with the red power LED removed; 4.7 mA with the
+AMS1117 also swapped for an **AP2111H**-3.3 (same pinout; *not* the AP2111**HA**, whose
+IN and OUT are swapped; 6 V max input). On a busy Seattle mesh (50–77 packets a minute) a
+bench node relaying MediaMesh on radio2 was stopped 68% of the time, with no missed
+packets and the same checksum-error rate as with `stop` off.
+
+**Suggested solar setup** (radio2 relaying MediaMesh): `powersaving on`, `set radio2
+mediamesh`, `set radio.irq stop`, red power LED removed. Without radio2, add `set
+radio.rxps on`.
+
 ### v2.4: Spectra-Cascadia, and the XL build (log in from the MeshCore app)
 
 The firmware is now called **Spectra-Cascadia** (`ver` → `Spectra-Cascadia v1.17.1.1`: the official MeshCore version it tracks, plus our release number; new
@@ -353,6 +401,8 @@ Replies come back as `  -> OK`, `  -> > value`, etc., like upstream.
 | `stats` | Uptime, packet, retry, echo and advert-guard counters, battery |
 | `stats-core`, `stats-radio`, `stats-packets` | Upstream-format JSON stats |
 | `powersaving [on\|off\|deep]` | 16 MHz core, or 8 MHz with the PLL off (reboot to apply) |
+| `get`/`set radio.irq off\|dio1\|stop`, `get radio.irq` | XL: sleep between packets (DIO1 on PC15; `stop` also without it) |
+| `get`/`set radio.rxps off\|on\|16\|32` | XL: SX1262 RX duty cycling (needs DIO1) |
 | `battery.charged [V]`, `get`/`set battery.vref`, `battery.offset`, `temp.offset`, `get temp` | XL: analog calibration |
 | `get battery`, `get`/`set battery.pin off\|pb0\|pb1`, `battery.divider`, `battery.cutoff`, `battery.resume` | Battery reading and low-voltage cutoff |
 | `get telemetry.volt [page]`, `get telemetry.temp [page]` | 7-day, 30-minute history |

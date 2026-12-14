@@ -56,6 +56,9 @@ void bkp_write(uint16_t v) { fake_bkp = v; }
 void enter_standby(void) { throw StandbyEntered(); }
 struct BootloaderEntered {};
 void rom_bootloader(void) { throw BootloaderEntered(); }
+static bool fake_dio1_wired = true, fake_dio1_level = false;
+bool dio1_high(void) { return fake_dio1_level; }
+bool dio1_selftest_hw(void) { return fake_dio1_wired; }
 static uint16_t fake_bkp_dr[8];
 static uint32_t fake_csr = (1UL << 27) | (1UL << 26);     // power-on
 uint16_t bkp_get(int n) { return fake_bkp_dr[n]; }
@@ -830,6 +833,129 @@ int main() {
       fake_ms += 7UL * 3600000UL; loop();
       CHECK(stat_radio_wd == f0 + 1, "off: never fires");
       cli("set radio.watchdog 6"); last_rx_ms = fake_ms; clearq(); }
+
+    // ── issue #1: DIO1 on PC15, radio.irq (test build, RAM only)
+    { int8_t was = dio1_ok;
+      dio1_ok = 0;
+      CHECK(cli("set radio.irq dio1").find("Error: DIO1 isn't wired") == 0, "radio.irq: refused when the self-test failed");
+      CHECK(cli("set radio.irq stop").find("OK - radio.irq stop") == 0, "radio.irq stop works without DIO1");
+      console_until = fake_ms; reboot_pending = false; clearq(); activity_at = 0; header_seen = false;
+      for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+      CHECK(idle_ok(), "stop without DIO1: idles");
+      { int r0 = radio.irq_reads; loop(); CHECK(radio.irq_reads > r0, "stop without DIO1: polls the radio on every wake"); }
+      cli("set radio.irq off");
+      CHECK(cli("get radio.irq").find("> off (DIO1 not wired") == 0, "radio.irq: off on an unwired board");
+      dio1_ok = 1;
+      CHECK(cli("set radio.irq banana") == "Error: off, dio1 or stop", "radio.irq: bad value");
+      CHECK(cli("set radio.irq dio1").find("OK - radio.irq dio1") == 0, "radio.irq dio1 accepted");
+      clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+      activity_at = 0; header_seen = false; fake_dio1_level = false;
+      int r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads == r0, "dio1: DIO1 low, no SPI poll");
+      fake_dio1_level = true; r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads > r0, "dio1: DIO1 high, flags read");
+      fake_dio1_level = false;
+      radio.irq = RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED; fake_dio1_level = true; loop();
+      CHECK(activity_at != 0, "dio1: a stray preamble starts the usual time limit");
+      fake_ms += 2000; loop();
+      CHECK(activity_at == 0, "dio1: and is let go when it expires");
+      radio.irq = 0; fake_dio1_level = false;
+      activity_at = fake_ms; r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads > r0, "dio1: polls while a packet may be arriving");
+      activity_at = 0; header_seen = false;
+      CHECK(cli("set radio.irq stop").find("OK - radio.irq stop") == 0 && rtc_ok, "radio.irq stop accepted");
+      CHECK(cli("get radio.irq").find("> stop (DIO1 wired)") == 0 && cal.irq == 2, "get radio.irq shows the mode; it is saved");
+      console_until = fake_ms; reboot_pending = false;   // a reboot earlier in the tests never happened
+      CHECK(idle_ok(), "stop: idle with nothing queued");
+      console_until = fake_ms + 5000; CHECK(!idle_ok(), "stop: console activity keeps it awake");
+      console_until = fake_ms; log_on = true; CHECK(!idle_ok(), "stop: logging keeps it awake"); log_on = false;
+      CHECK(cli("set radio.irq off") == "OK - radio.irq off", "radio.irq off");
+      r0 = radio.irq_reads; loop();
+      CHECK(radio.irq_reads > r0, "off: polls every loop again");
+      dio1_ok = was; clearq(); }
+
+    // ── radio.rxps: SX1262 RX duty cycling (test build)
+    { int8_t was = dio1_ok;
+      dio1_ok = 0;
+      CHECK(cli("set radio.rxps on").find("Error: needs DIO1") == 0, "rxps: refused without DIO1");
+      dio1_ok = 1; irq_mode = 0;
+      CHECK(cli("set radio.rxps 64").find("Error: off, on, 16 or 32") == 0, "rxps: bad value");
+      int d0 = radio.rx_duty;
+      std::string r = cli("set radio.rxps on");
+      CHECK(r.find("OK - radio.rxps on") == 0 || r.find("OK - but continuous") == 0, "rxps on accepted");
+      CHECK(irq_mode == 1, "rxps: turns on the dio1 gate");
+      if (cfg.sf <= 8) {
+        CHECK(radio.rx_duty > d0 && radio.duty_pre == 32 && rxps_armed, "rxps: duty cycle armed for 32-symbol senders");
+        CHECK(cli("get radio.rxps").find("> on: pre=32 rx=") == 0, "get radio.rxps shows the windows");
+        CHECK(rxps_rx_us > 0 && rxps_sleep_us > rxps_rx_us, "rxps: sleeps longer than it listens at SF<=8");
+        int c0 = radio.rx_cont; noise_floor_sample(0); CHECK(radio.rx_cont == c0, "rxps: no RSSI sampling");
+        // a stray preamble that expires re-arms the duty cycle
+        d0 = radio.rx_duty; activity_at = 0;
+        rx_active(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED); fake_ms += preamble_ms + 1;
+        rx_active(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
+        CHECK(radio.rx_duty > d0 && rxps_rearms > 0, "rxps: re-armed after the activity timeout");
+        CHECK(cli("set radio.rxps 16").find("OK - but continuous") == 0 && !rxps_armed, "rxps 16 at SF<=8: no room to sleep");
+      }
+      cli("set radio.rxps on");
+      CHECK(cli("set radio.irq off").find("OK") == 0 && rxps_pre == 0, "radio.irq off also ends rxps");
+      CHECK(cli("get radio.rxps") == "> off", "rxps off");
+      d0 = radio.rx_duty; int c1 = radio.rx_cont; rx_start();
+      CHECK(radio.rx_duty == d0 && radio.rx_cont > c1, "rxps off: continuous RX");
+      dio1_ok = was; irq_mode = 0; }
+
+    // ── radio2 with power saving: hop-aware stop
+    { int8_t was = dio1_ok; dio1_ok = 1; clearq();
+      CHECK(cli("set radio2 mediamesh").find("OK - radio2") == 0, "r2+ps: radio2 on");
+      CHECK(r2_active(), "r2+ps: relaying");
+      cli("set radio.irq dio1");
+      CHECK(cli("set radio.rxps on").find("OK - radio.rxps on: waits while radio2 is on") == 0 && !rxps_armed, "rxps: set ahead, waits for radio2");
+      CHECK(cal.rxps == 1 && cal.irq == 1, "rxps and radio.irq are saved");
+      CHECK(cli("set radio2 off").find("OK") == 0, "radio2 off");
+      fake_ms += 3000; loop(); clearq();
+      CHECK(rxps_armed || cfg.sf > 8, "radio2 off: rxps takes over");
+      CHECK(cli("set radio2 mediamesh").find("OK - radio2") == 0, "radio2 back on");
+      fake_ms += 3000; loop(); clearq();
+      CHECK(!rxps_armed, "radio2 on: continuous RX again");
+      cli("set radio.rxps off");
+      CHECK(cal.rxps == 0, "rxps off is saved");
+      // hop-aware stop: radio2 no longer blocks STOP when DIO1 is wired
+      cli("set radio.irq stop"); console_until = fake_ms; reboot_pending = false; clearq();
+      for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+      activity_at = 0; header_seen = false; r2_apply_at = 0;
+      CHECK(idle_ok(), "stop: idles between radio2 hops with DIO1");
+      fake_dio1_level = false; { int r0 = radio.irq_reads; loop(); CHECK(radio.irq_reads == r0, "radio2 + gate: no SPI poll while DIO1 is low"); }
+      dio1_ok = 0; CHECK(!idle_ok(), "stop: radio2 without DIO1 stays awake"); dio1_ok = 1;
+      // test5: a queued send no longer keeps it awake; STOP wakes 1 ms before it's due
+      { uint8_t pk[20] = { 0x11, 0 }; clearq();
+        CHECK(next_due_ms() == INT32_MAX, "test5: nothing queued");
+        int q = txq_push1(pk, sizeof pk, 1, 700, cur_prof);
+        CHECK(q >= 0 && idle_ok(), "test5: idles with a send waiting");
+        int32_t d = next_due_ms(); CHECK(d > 600 && d <= 700, "test5: next_due_ms finds the waiting send");
+        if (q >= 0) txq[q].prof = !cur_prof;
+        CHECK(next_due_ms() == INT32_MAX, "test5: a send for the other profile waits for the hop");
+        clearq(); }
+      // test6: sleep through a packet once its header is in
+      { clearq(); activity_at = 0; header_seen = false; hdr_latched = false;
+        console_until = fake_ms; uint32_t s0 = st_rx_sleeps;
+        radio.irq = RADIOLIB_SX126X_IRQ_HEADER_VALID; fake_dio1_level = true; loop();
+        CHECK(hdr_latched && header_seen && st_rx_sleeps == s0 + 1, "test6: header latched, flags cleared");
+        fake_dio1_level = false; radio.irq = 0;
+        CHECK(rx_active(0), "test6: the packet still counts as arriving");
+        console_until = fake_ms;
+        CHECK(idle_ok(), "test6: STOP allowed while the packet arrives");
+        { int r0 = radio.irq_reads; uint32_t sw0 = sw_count; loop();
+          CHECK(radio.irq_reads == r0 && sw_count == sw0, "test6: no SPI poll and no hop while latched"); }
+        fake_ms += max_pkt_ms + 1;
+        CHECK(!rx_active(0) && !hdr_latched && !header_seen, "test6: backstop lets go after max_pkt_ms");
+        radio.irq = RADIOLIB_SX126X_IRQ_HEADER_VALID; fake_dio1_level = true; loop(); fake_dio1_level = false; radio.irq = 0;
+        CHECK(hdr_latched, "test6: latched again");
+        rx_start(); CHECK(!hdr_latched, "test6: a fresh receive clears the latch");
+        activity_at = 0; header_seen = false; }
+      { uint32_t m0 = sw_max_ok_us, n0 = sw_count; sw_quiet = true; radio_tune(!cur_prof); sw_quiet = false;
+        CHECK(sw_max_ok_us == m0 && sw_count == n0 + 1, "test5: hops straight out of STOP aren't timed"); }
+      cli("set radio.irq off"); cli("set radio2 off");
+      CHECK(cal.irq == 0 && cal.rxps == 0, "radio.irq off is saved, and ends rxps");
+      dio1_ok = was; irq_mode = 0; clearq(); }
 
     // ── 1.17.1.2: login attempt limits
     { limiter_on = true; xl_lg_n = 0; xl_lock_until = 0; xl_bad = 0; xl_lock_level = 0;

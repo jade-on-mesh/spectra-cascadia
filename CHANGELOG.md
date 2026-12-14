@@ -9,6 +9,32 @@ base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
 
+## [1.19.0.2.2] - 2026-12-13
+
+Power saving for solar nodes ([issue #1](https://github.com/jade-on-mesh/spectra-cascadia/issues/1)). XL only; the
+standard image is unchanged apart from the version. Bench-tested on a DX-PJ26-V1.2 (test builds test1–test6).
+
+### Added (XL)
+- DIO1 on PC15 (DX-PJ26-V1.2 boards): a boot self-test (CAD) reports whether it is wired; all RX flags are now
+  mapped to DIO1
+- `radio.irq off|dio1|stop` (saved): `dio1` skips the SPI poll while DIO1 is low; `stop` puts the STM32 in STOP mode
+  whenever it can, woken by DIO1, the console RX pin or an LSI RTC alarm (calibrated against SysTick). It sleeps
+  while repeats wait in the TX queue, through received packets (header flags cleared, wakes at RX_DONE, longest
+  airtime as a backstop), and between radio2 hops (made on the RTC's 50 µs ticks). Works without DIO1 by polling
+  the radio from the RTC every 5–50 ms; radio2 needs DIO1 to sleep. The ADC is powered down between readings.
+  `get radio.irq` reports wakes, `stop=`, `hops=` and `rxsleep=`
+- `radio.rxps off|on|16|32` (saved, needs DIO1): SX1262 RX duty cycling (RadioLib `startReceiveDutyCycleAuto`),
+  waits while radio2 is on; skips noise-floor sampling and the RSSI busy check; re-arms after other radio access
+
+### Measured
+- evranch (3.3 V bench): 11.3 mA (`powersaving deep`) → 7.7 mA in `stop`; 6.3 mA with the red power LED removed;
+  4.7 mA with the AMS1117 also replaced by an AP2111H-3.3
+- Busy Seattle mesh with radio2 (MediaMesh) on: STM32 stopped 68% of the time, no missed packets, checksum-error
+  share 17.9% in `stop` vs 19.0% with it off
+
+### Fixed (XL)
+- The build disables the HAL EXTI module, which made `attachInterrupt()` a no-op; EXTI is now set up by registers
+
 ## [1.19.0.2.1] - 2026-12-07
 
 Rolls in the repeater-relevant changes from Halo Keymind Cascade **1.19.0.2** (preview
