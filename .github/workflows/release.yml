@@ -55,6 +55,22 @@ jobs:
           files: |
             dist/*.hex
             dist/*.bin
+      # Put the new release on the MediaMesh Flasher right away instead of waiting for its
+      # 30-minute check (which GitHub sometimes delays for hours). Needs the repository secret
+      # FLASHER_DISPATCH_TOKEN: a fine-grained token for jade-on-mesh/wadamesh-tak with
+      # "Actions: Read and write". Without it this step only notes that it was skipped.
+      - name: Update the MediaMesh Flasher
+        if: steps.ver.outputs.new == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.FLASHER_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice title=MediaMesh Flasher::FLASHER_DISPATCH_TOKEN isn't set; the flasher picks this release up on its next 30-minute check."
+            exit 0
+          fi
+          gh workflow run flasher-pages.yml -R jade-on-mesh/wadamesh-tak --ref main
+          echo "::notice title=MediaMesh Flasher::Asked the flasher to publish ${{ steps.ver.outputs.version }} now."
 
   # Informational: the normal `pio run` path (registry packages). Never blocks a release.
   registry-build:
