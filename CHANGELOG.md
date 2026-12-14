@@ -9,6 +9,13 @@ base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
 
+## [Unreleased]
+
+### Added (XL)
+- `get radio.irq` shows `console=`: the share of time the chip was kept awake because someone was typing (the
+  console stays awake 30 s after each keystroke), so a low `stop=` right after enabling it isn't mistaken for a
+  failure to sleep ([issue #1](https://github.com/jade-on-mesh/spectra-cascadia/issues/1#issuecomment-7687337848))
+
 ## [1.19.0.2.2] - 2026-12-13
 
 Power saving for solar nodes ([issue #1](https://github.com/jade-on-mesh/spectra-cascadia/issues/1)). XL only; the

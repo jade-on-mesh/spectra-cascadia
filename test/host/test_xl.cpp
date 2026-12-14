@@ -865,6 +865,8 @@ int main() {
       activity_at = 0; header_seen = false;
       CHECK(cli("set radio.irq stop").find("OK - radio.irq stop") == 0 && rtc_ok, "radio.irq stop accepted");
       CHECK(cli("get radio.irq").find("> stop (DIO1 wired)") == 0 && cal.irq == 2, "get radio.irq shows the mode; it is saved");
+      { console_until = fake_ms + 30000; for (int i = 0; i < 10; i++) { idle_stop(); fake_ms += 1000; } idle_stop();
+        CHECK(cli("get radio.irq").find(" console=") != std::string::npos && st_console_ms >= 9000, "get radio.irq shows time kept awake by the console"); }
       console_until = fake_ms; reboot_pending = false;   // a reboot earlier in the tests never happened
       CHECK(idle_ok(), "stop: idle with nothing queued");
       console_until = fake_ms + 5000; CHECK(!idle_ok(), "stop: console activity keeps it awake");

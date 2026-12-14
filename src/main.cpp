@@ -1023,7 +1023,7 @@ static uint8_t  irq_mode = 0;              // 0 off, 1 dio1, 2 stop
 static int8_t   dio1_ok = -1;              // -1 not tested, 0 not wired, 1 wired
 static uint8_t  irq_mode_x(void) { return dio1_ok == 1 ? irq_mode : 0; }   // gated on DIO1
 static bool     rtc_ok = false;
-static uint32_t irq_since_ms = 0, st_stop_ms = 0, st_stops = 0, st_spi_skip = 0, st_hops = 0;
+static uint32_t irq_since_ms = 0, st_stop_ms = 0, st_stops = 0, st_spi_skip = 0, st_hops = 0, st_console_ms = 0;
 static volatile uint32_t st_wake_dio = 0, st_wake_uart = 0, st_wake_rtc = 0;
 static volatile uint32_t console_until = 0;
 static uint32_t lsi_tps = 20000;           // RTC ticks per second (LSI/2, calibrated against SysTick)
@@ -3293,10 +3293,11 @@ XL_HI static void handle_get(const char* k, char* reply) {
     else if (!strcmp(k, "radio.irq")) {
         static const char* const nm[] = { "off", "dio1", "stop" };
         uint32_t span = millis() - irq_since_ms;
-        sprintf(reply, "> %s (DIO1 %s) skip=%lu wake dio1/uart/rtc=%lu/%lu/%lu stop=%lu%% hops=%lu rxsleep=%lu lsi=%luHz",
+        sprintf(reply, "> %s (DIO1 %s) skip=%lu wake dio1/uart/rtc=%lu/%lu/%lu stop=%lu%% console=%lu%% hops=%lu rxsleep=%lu lsi=%luHz",
                 nm[irq_mode], dio1_ok == 1 ? "wired" : "not wired", (unsigned long)st_spi_skip,
                 (unsigned long)st_wake_dio, (unsigned long)st_wake_uart, (unsigned long)st_wake_rtc,
-                (unsigned long)(span ? (uint64_t)st_stop_ms * 100 / span : 0), (unsigned long)st_hops, (unsigned long)st_rx_sleeps, (unsigned long)lsi_tps * 2);
+                (unsigned long)(span ? (uint64_t)st_stop_ms * 100 / span : 0),
+                (unsigned long)(span ? (uint64_t)st_console_ms * 100 / span : 0), (unsigned long)st_hops, (unsigned long)st_rx_sleeps, (unsigned long)lsi_tps * 2);
     }
     else if (!strcmp(k, "radio.watchdog")) {
         if (app.radio_wd_h == 0xFFFF) strcpy(reply, "> off");
@@ -3528,7 +3529,7 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
         if (!m && rxps_pre) { rxps_pre = 0; rx_start(); }      // duty cycling needs the gate
         cal.irq = m; if (!m) cal.rxps = 0;
         cfg_save();
-        irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = st_hops = st_rx_sleeps = 0;
+        irq_since_ms = millis(); st_stop_ms = st_stops = st_spi_skip = st_hops = st_rx_sleeps = st_console_ms = 0;
         st_wake_dio = st_wake_uart = st_wake_rtc = 0;
         console_until = millis() + 10000;              // keep the console awake to read the reply
         sprintf(reply, "OK - radio.irq %s", v);
@@ -4157,7 +4158,17 @@ static int32_t next_due_ms(void) {
     }
     return best;
 }
+// Time kept awake by the console (30 s after each keystroke), so `get radio.irq` can show
+// why stop= is low right after typing.
+static uint32_t idle_last_ms = 0;
+static bool     idle_last_console = false;
 static void idle_stop(void) {
+    {
+        uint32_t now = millis();
+        if (idle_last_console) st_console_ms += now - idle_last_ms;
+        idle_last_ms = now;
+        idle_last_console = (int32_t)(now - console_until) < 0;
+    }
 #if defined(ARDUINO_ARCH_STM32)
     if (!idle_ok() || !(USART1->SR & USART_SR_TC)) { __WFI(); return; }
     if (adc_ready) { ADC1->CR2 = 0; adc_ready = false; }      // ADC and temp sensor off until the next reading

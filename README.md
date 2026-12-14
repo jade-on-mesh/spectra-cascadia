@@ -71,8 +71,10 @@ waits while radio2 is on, skips noise-floor sampling and the `int.thresh` RSSI c
 re-arms itself after anything else touches the radio. Senders older than MeshCore 1.16
 (16-symbol preambles at SF7–8) may be missed.
 
-`get radio.irq` shows wakes by source, the time stopped (`stop=`), radio2 `hops=` and
-packets slept through (`rxsleep=`); `get radio.rxps` shows the windows.
+`get radio.irq` shows wakes by source, the time stopped (`stop=`), the time kept awake by
+the console (`console=`: right after typing, a low `stop=` is just this), radio2 `hops=` and
+packets slept through (`rxsleep=`); `get radio.rxps` shows the windows. Leave the console
+alone for a few minutes before judging `stop=`.
 
 **Measured.** evranch, DX-PJ26-V1.2 on a 3.3 V bench supply: 11.3 mA (`powersaving
 deep`) → **7.7 mA** in `stop`; 6.3 mA with the red power LED removed; 4.7 mA with the
