@@ -120,7 +120,6 @@ else
     # -- Flash --------------------------------------------------------------------
     echo "Flashing -> $PORT @ ${BAUD}..."
     stm32flash \
-        -e 0 \
         -w "part1.bin" \
         -i "rts,-dtr,dtr:-rts,-dtr,dtr" \
         -v \
@@ -129,7 +128,6 @@ else
         "$PORT"
 
     stm32flash \
-        -e 0 \
         -w "part2.bin" \
         -v \
         -R \
