@@ -9,6 +9,23 @@ base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
 
+## [1.19.0.2.4] - 2026-12-19
+
+XL only; the standard image is unchanged apart from the version.
+
+### Fixed (XL)
+- `radio.rxps` saves power again ([#4](https://github.com/jade-on-mesh/spectra-cascadia/issues/4),
+  fixed by evranch in [#5](https://github.com/jade-on-mesh/spectra-cascadia/pull/5)). Since 1.19.0.2.2 it drew
+  about 27 mA: duty-cycled receive left RXEN and TXEN both low, so the SX1262 didn't sleep, and the receive
+  timeout interrupt raised DIO1 and left it high, so the processor didn't either. RXEN is now held high after
+  arming and the timeout interrupt is no longer enabled. Measured with `radio.irq stop` and `radio.rxps on`:
+  4.8 mA on a stock board (7.7 mA without rxps), 2.0 mA with the LED removed and the regulator swapped
+
+### Changed
+- Docs: with radio2 relaying MediaMesh, use `powersaving off`. With `radio.irq stop` the chip sleeps most of
+  the time, so the faster clock draws less overall (evranch: 8.5 mA off, 9.5 mA on, 12 mA deep). Without
+  radio2 the clock setting makes no difference
+
 ## [1.19.0.2.3] - 2026-12-14
 
 XL only; the standard image is unchanged apart from the version.

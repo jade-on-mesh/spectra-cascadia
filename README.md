@@ -84,16 +84,27 @@ aren't re-sent on each hop. radio2 now sizes its preambles from the 95th percent
 of the boot. `stats-core` adds `radio_irq`, `stop_pct` and `rxsleep`, so a node's power saving
 can be checked remotely.
 
+**1.19.0.2.4.** `radio.rxps` now saves power as intended (evranch, [#4](https://github.com/jade-on-mesh/spectra-cascadia/issues/4),
+[#5](https://github.com/jade-on-mesh/spectra-cascadia/pull/5)). Since 1.19.0.2.2 it had drawn about
+27 mA: RadioLib left the antenna switch's RXEN and TXEN both low in duty-cycled receive, which kept
+the SX1262 from sleeping, and the radio's receive timeout raised DIO1 and left it high, which kept
+the processor awake. RXEN is now held high and the timeout interrupt is off.
+
 **Measured.** evranch, DX-PJ26-V1.2 on a 3.3 V bench supply: 11.3 mA (`powersaving
 deep`) → **7.7 mA** in `stop`; 6.3 mA with the red power LED removed; 4.7 mA with the
 AMS1117 also swapped for an **AP2111H**-3.3 (same pinout; *not* the AP2111**HA**, whose
-IN and OUT are swapped; 6 V max input). On a busy Seattle mesh (50–77 packets a minute) a
+IN and OUT are swapped; 6 V max input). With 1.19.0.2.4 and `radio.rxps on`: **4.8 mA** on a
+stock board, **2.0 mA** with the LED removed and the AP2111H fitted (98% stopped overnight, no
+dropped packets). With radio2 relaying MediaMesh and `stop` (no MediaMesh traffic nearby):
+8.5 mA with `powersaving off`, 9.5 mA `on`, 12 mA `deep` on the modified board. With this much
+time asleep, the faster clock wins: it finishes sooner and goes back to sleep. Without radio2 the
+clock makes no difference (4.7 mA in all three). On a busy Seattle mesh (50–77 packets a minute) a
 bench node relaying MediaMesh on radio2 was stopped 68% of the time, with no missed
 packets and the same checksum-error rate as with `stop` off.
 
-**Suggested solar setup** (radio2 relaying MediaMesh): `powersaving on`, `set radio2
-mediamesh`, `set radio.irq stop`, red power LED removed. Without radio2, add `set
-radio.rxps on`.
+**Suggested solar setup** (radio2 relaying MediaMesh): `powersaving off`, `set radio2
+mediamesh`, `set radio.irq stop`, red power LED removed. Without radio2: `set radio2 off`,
+`set radio.irq stop`, `set radio.rxps on` (1.19.0.2.4 or later); the clock setting doesn't matter.
 
 ### v2.4: Spectra-Cascadia, and the XL build (log in from the MeshCore app)
 
@@ -248,6 +259,9 @@ with the PLL switched off. On the same board vaddieg measured about **8 mA less*
 battery than at 64 MHz ([meshcore-specter-dx-lr30](https://github.com/vaddieg/meshcore-specter-dx-lr30)).
 Logins, advert signature checks and radio2 hops are slowest in this mode; radio2 measures
 its own switch time and lengthens its preambles to match.
+On the XL build with `radio.irq stop` (1.19.0.2.2 and later) the chip sleeps most of the
+time, and a slower clock no longer helps: it makes no difference without radio2 and costs
+current with radio2 on (see 1.19.0.2.4 above).
 
 **Battery voltage.** With no wiring, `get battery` reports the chip's own supply voltage
 (VDD). That only tracks the battery when you use a plain LDO regulator, such as the HT7333.
