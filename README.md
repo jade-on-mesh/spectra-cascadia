@@ -136,6 +136,7 @@ room in the lower 62 KB for the server side of upstream `simple_repeater`:
 | `set/get ro.password` (read-only login role, official MeshCore 1.19) | ✓ (1.18.0.3.2) |
 | `region unknown auto\|allow\|deny\|all`, `region denyf * except-text\|except-advert`, `#BlackHole86` sink scope, 45 s cold-start repeat hold | ✓ (1.19.0.1.1) |
 | `get radio.chip`; retries keep queue room for ACKs and give up on a channel that stays busy | ✓ (1.19.0.2.1) |
+| Status `err_events`: watchdog reset (bit 3) and packets dropped after 60 s in the TX queue (bit 4) | ✓ (1.19.0.3.1) |
 | `get/set prv.key`, `erase`, `log` over the air | refused: USB only |
 
 **Login is off until you set a password over USB:**

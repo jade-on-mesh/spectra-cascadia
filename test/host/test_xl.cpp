@@ -1465,6 +1465,78 @@ int main() {
         cli("region save"); }
     }
 
+    // ── 1.19.0.3.1: TX queue expiry (MeshCore dev 6b5494829)
+    { clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false; xl_err_flags = 0;
+      uint8_t pk[] = { (PT_GRP_TXT << 2) | ROUTE_FLOOD, 1, 0x45, 0x71, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+      on_receive(pk, sizeof(pk), 0);
+      CHECK(queued() == 1, "(flood queued)");
+      TxItem* t = last_q(); t->due = fake_ms + 70000;                // held back, e.g. by the airtime budget
+      Pkt p; parse(pk, sizeof(pk), p); uint8_t h[8]; packet_hash(h, p.ptype, 0, p.payload, p.payload_len);
+      fake_ms += 60000; txq_service(0);
+      CHECK(queued() == 1 && was_seen(h), "queued 60 s: still kept");
+      fake_ms += 1; uint32_t e0 = stat_expired; txq_service(0);
+      CHECK(queued() == 0 && stat_expired == e0 + 1 && !was_seen(h) && (xl_err_flags & ERR_EVENT_PKT_EXPIRED),
+            "queued over 60 s: dropped, seen entry cleared, ERR_EVENT_PKT_EXPIRED set");
+      bool slots_free = true; for (int i = 0; i < RT_SLOTS; i++) slots_free &= !rt[i].used;
+      CHECK(slots_free, "its retry slot is freed too");
+      clearq(); on_receive(pk, sizeof(pk), 0);
+      CHECK(queued() == 1, "a later copy of the expired packet is forwarded again");
+      clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false; xl_err_flags = 0; }
+
+    // ── 1.19.0.3.1: status err_events ERR_EVENT_WATCHDOG_RESET (MeshCore dev 2dbe0561f)
+    { const char* w0 = reset_why; reset_why = "watchdog";
+      xl_init(); login(a, "swordfish", ts_now++, false); clearq();
+      uint8_t s[] = { REQ_TYPE_GET_STATUS, 0, 0, 0, 0 }; Pkt p;
+      req(a, ts_now++, s, sizeof(s), PT_REQ);
+      uint8_t d[200]; int m = open_reply(last_q(), a, p, d); uint16_t ev = 0; memcpy(&ev, d + 44, 2);
+      CHECK(m >= 56 && ev == ERR_EVENT_WATCHDOG_RESET, "status err_events: watchdog reset flagged");
+      reset_why = w0; clearq();
+      req(a, ts_now++, s, sizeof(s), PT_REQ);
+      m = open_reply(last_q(), a, p, d); memcpy(&ev, d + 44, 2);
+      CHECK(m >= 56 && ev == 0, "status err_events: not after other resets"); clearq(); }
+
+    // ── 1.19.0.3.1: protected receive (Halo Keymind Cascade 1.19.0.3, hasProtectedReceive)
+    { clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false;
+      uint8_t pk[] = { (PT_GRP_TXT << 2) | ROUTE_FLOOD, 1, 0x45, 0x72, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+      on_receive(pk, sizeof(pk), 0);
+      TxItem* t = last_q(); t->due = fake_ms; t->busy_since = fake_ms - 5000;   // busy for 5 s already
+      int tx0 = radio.tx_count; hdr_latched = false; header_seen = true; activity_at = fake_ms - 100;
+      radio.irq = RADIOLIB_SX126X_IRQ_HEADER_VALID;
+      txq_service(radio.getIrqFlags() & ~RADIOLIB_SX126X_IRQ_TX_DONE);
+      CHECK(radio.tx_count == tx0 && queued() == 1, "past the 4 s busy ceiling, a packet still arriving isn't cut off");
+      radio.irq = 0; activity_at = 0; header_seen = false; t->due = fake_ms; t->busy_since = fake_ms - 5000;
+      more.cad = 1; radio.scan_result = RADIOLIB_LORA_DETECTED;
+      txq_service(0);
+      CHECK(radio.tx_count == tx0 + 1, "plain channel activity (CAD) past the ceiling: sent, as before");
+      more.cad = 0; radio.scan_result = RADIOLIB_CHANNEL_FREE; clearq(); for (int i = 0; i < RT_SLOTS; i++) rt[i].used = false; }
+
+    // ── 1.19.0.3.1: stale deadlines after 24.8 days of uptime
+    { uint32_t m0 = fake_ms;
+      fake_ms = 0x80000010UL; console_until = 0; xl_lock_until = 30001;   // boot-time values, 24.8 days on
+      CHECK((int32_t)(millis() - console_until) < 0, "(without the rebase, the console would look busy)");
+      stale_rebase(console_until); stale_rebase(xl_lock_until);
+      CHECK((int32_t)(millis() - console_until) >= 0 && xl_login_allowed(), "stale console deadline and login lockout retired");
+      fake_ms = 0x80000010UL; uint32_t fut = fake_ms + 30000; console_until = fut; stale_rebase(console_until);
+      CHECK(console_until == fut, "a real deadline ahead is left alone");
+      console_until = fake_ms - 0x50000000UL; stale_rebase(console_until);
+      CHECK(console_until == fake_ms - 1, "one left 15 days behind is moved to just passed");
+      console_until = 0; xl_lock_until = 0; xl_lg_n = 0; fake_ms = m0; }
+
+    // ── 1.19.0.3.1: SX1262 AGC lockup workaround, retained through warm sleep
+    { Module* md = radio.m;
+      CHECK(md->regs[0x08A3] == 0x01, "AGC patch: register 0x08A3 keeps only bit 0 (ST mode)");
+      CHECK(md->regs[0x029F] >= 1 && md->regs[0x02A0 + 2 * (md->regs[0x029F] - 1)] == 0x08
+            && md->regs[0x02A1 + 2 * (md->regs[0x029F] - 1)] == 0xA3, "AGC patch: 0x08A3 on the retention list");
+      cli("set radio.rxgain on");
+      CHECK(md->regs[0x029F] == 2 && md->regs[0x02A0] == 0x08 && md->regs[0x02A1] == 0xAC && md->regs[0x02A2] == 0x08
+            && md->regs[0x02A3] == 0xA3, "set radio.rxgain: RX gain and AGC patch both retained");
+      cli("set radio.rxgain on");
+      CHECK(md->regs[0x029F] == 2, "no duplicate entries");
+      md->regs[0x029F] = 4; md->regs[0x02A0] = 0x07; md->regs[0x02A1] = 0x36; md->regs[0x02A2] = 0x07; md->regs[0x02A3] = 0x37;
+      md->regs[0x02A4] = 0x07; md->regs[0x02A5] = 0x38; md->regs[0x02A6] = 0x07; md->regs[0x02A7] = 0x39;
+      CHECK(!radio.agcPatch() && md->regs[0x029F] == 4 && md->regs[0x02A0] == 0x07, "full retention list: left as it is, reported");
+      cli("set radio.rxgain off"); }
+
     // ── packets for other nodes are untouched
     { uint8_t pl[40]; pl[0] = own_pubkey[0] ^ 1; pl[1] = 5; memset(pl + 2, 0xAB, 18);
       uint8_t pk[64]; int n = mk_pkt(pk, (PT_REQ << 2) | ROUTE_FLOOD, &hop, 1, pl, 20);

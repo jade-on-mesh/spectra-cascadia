@@ -1,6 +1,6 @@
 /*
  * Spectra-Cascadia — Native MeshCore Repeater for STM32F103C8T6 + SX1262 (DX-LR30)
- * Version: 1.19.0.2.1 (Halo Keymind Cascade 1.19.0.2, on official MeshCore 1.19.0, + Spectra-Cascadia release 1)
+ * Version: 1.19.0.3.1 (Halo Keymind Cascade 1.19.0.3, on official MeshCore 1.19.0, + Spectra-Cascadia release 1)
  *
  * Built with -DSPECTER_XL (the "XL" 128 KB build) it also accepts logins from the
  * normal MeshCore app: status, telemetry, neighbours and the full CLI over the air.
@@ -49,7 +49,7 @@
 #endif
 
 #define FW_NAME    "Spectra-Cascadia"
-#define FW_VERSION "v1.19.0.2.4" // Halo Keymind Cascade version + our release number
+#define FW_VERSION "v1.19.0.3.1" // Halo Keymind Cascade version + our release number
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  First-boot defaults — override with -D in platformio.ini (or change at
@@ -867,6 +867,11 @@ static void mark_seen(const uint8_t h[8]) {
     memcpy(dedup_buf[dedup_head], h, 8);
     dedup_head = (dedup_head + 1) % DEDUP_SIZE;
 }
+#ifdef SPECTER_XL
+static void unmark_seen(const uint8_t h[8]) {     // SimpleMeshTables::clear
+    for (int i = 0; i < DEDUP_SIZE; i++) if (memcmp(dedup_buf[i], h, 8) == 0) memset(dedup_buf[i], 0, 8);
+}
+#endif
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Radio
@@ -879,6 +884,27 @@ public:
     uint32_t packetStatus() { return getPacketStatus(); }
 #ifdef SPECTER_XL
     bool rxHadCrc() { return getMod()->SPIreadRegister(0x076B) & 0x10; }   // REG_FREQ_ERROR_RX_CRC bit 4 (getLoRaRxHeaderInfo)
+    // AGC lockup workaround under strong off-channel interference (MeshCore #4172, 5c2e3c099 /
+    // 24c199e31; Halo Keymind Cascade 1.19.0.3 default "st"): keep only bit 0 of register
+    // 0x08A3, as ST's STM32WL driver does, and add 0x08A3 to the chip's retention list (at
+    // most four registers, kept through warm sleep: agc.reset.interval, radio.rxps) next to
+    // what is there, e.g. RadioLib's RX gain entry. Run after every setRxBoostedGainMode().
+    bool agcPatch() {
+        Module* m = getMod();
+        uint8_t l[9];
+        m->SPIreadRegisterBurst(0x029F, 9, l);
+        if (l[0] > 4) return false;
+        bool have = false;
+        for (int j = 0; j < l[0]; j++) have |= l[1 + 2 * j] == 0x08 && l[2 + 2 * j] == 0xA3;
+        if (!have) {
+            if (l[0] == 4) return false;
+            l[1 + 2 * l[0]] = 0x08; l[2 + 2 * l[0]] = 0xA3; l[0]++;
+            m->SPIwriteRegisterBurst(0x029F, l, 1 + 2 * l[0]);
+        }
+        uint8_t v = m->SPIreadRegister(0x08A3) & 0x01;
+        m->SPIwriteRegister(0x08A3, v);
+        return m->SPIreadRegister(0x08A3) == v;
+    }
 #endif
     int rssiInst() { uint8_t r = 0; getMod()->SPIreadStream(RADIOLIB_SX126X_CMD_GET_RSSI_INST, &r, 1); return -(int)r / 2; }
 };
@@ -960,6 +986,7 @@ static bool radio_init(void) {
     max_pkt_ms  = airtime_ms(255) + 50;
 #ifdef SPECTER_XL
     if (app.rxgain) radio.setRxBoostedGainMode(true);
+    if (!radio.agcPatch()) Serial1.println("AGC patch failed");
     r2_reset();
 #endif
     return true;
@@ -1409,6 +1436,7 @@ struct TxItem {
     uint8_t  score;            // XL rxdelay: reception score ×100 of the copy queued
 #ifdef SPECTER_XL
     uint8_t  prof;             // radio2: 0 radio, 1 radio2
+    uint32_t at;               // when it was queued (TX queue expiry)
 #endif
     uint32_t due, busy_since;
     uint8_t  buf[MAX_PKT];
@@ -1481,6 +1509,7 @@ static int txq_push(const uint8_t* buf, int len, uint8_t pri, uint32_t delay_ms)
     t.due = millis() + delay_ms; t.busy_since = 0;
 #ifdef SPECTER_XL
     t.prof = prof;
+    t.at = millis();
 #endif
     memcpy(t.buf, buf, len);
     return slot;
@@ -1671,9 +1700,25 @@ static void rt_service(void) {
 
 static uint32_t stat_rx = 0, stat_fwd = 0, stat_drop = 0, stat_tx = 0, stat_lbt = 0;
 
+#ifdef SPECTER_XL
+// TX queue expiry (MeshCore dev 6b5494829 / c2d354ac0, in Halo Keymind Cascade 1.19.0.3):
+// a packet still queued 60 s after it was queued (airtime budget, busy channel) is
+// dropped instead of going out stale. Its seen entry is cleared so a later copy heard
+// on another path is forwarded, and status err_events gets ERR_EVENT_PKT_EXPIRED.
+#define MAX_PACKET_QUEUE_AGE_MS 60000UL
+#define ERR_EVENT_WATCHDOG_RESET (1 << 3)
+#define ERR_EVENT_PKT_EXPIRED    (1 << 4)
+static uint16_t xl_err_flags = 0;                   // status err_events (sticky, as upstream _err_flags)
+static uint32_t stat_expired = 0;
+static void txq_expire(uint32_t now);
+#endif
+
 static void txq_service(uint32_t irq) {
     uint32_t now = millis();
     int best = -1;
+#ifdef SPECTER_XL
+    txq_expire(now);
+#endif
     for (int i = 0; i < TXQ_SIZE; i++) {
 #ifdef SPECTER_XL
         if (txq[i].used && txq[i].prof && !r2_active()) { txq[i].used = false; continue; }   // radio2 gone
@@ -1687,7 +1732,16 @@ static void txq_service(uint32_t irq) {
     TxItem& t = txq[best];
     if (channel_busy(irq)) {
         if (t.busy_since == 0) t.busy_since = now;
+#ifdef SPECTER_XL
+        bool opt = t.rslot >= 0 && rt[t.rslot].used && rt[t.rslot].attempt;   // an automatic retry
+        // Protected receive (Halo Keymind Cascade 1.19.0.3, hasProtectedReceive): while a
+        // packet is actually arriving (preamble or header held, within its time limit), a
+        // non-optional send keeps waiting past the ceiling instead of cutting it off.
+        bool rx_held = activity_at && now - activity_at <= max_pkt_ms;
+        if (now - t.busy_since < 4000 || (!opt && rx_held)) {
+#else
         if (now - t.busy_since < 4000) {             // getCADFailMaxDuration()
+#endif
             t.due = now + rnd_range(1, 5) * 120;     // getCADFailRetryDelay()
             stat_lbt++;
             return;
@@ -1696,7 +1750,7 @@ static void txq_service(uint32_t irq) {
         // Still busy after the wait (Halo Keymind Cascade 1.19.0.2, ChannelAdmission::DropRetry):
         // an automatic retry is optional, so drop it (and its slot) instead of forcing it out
         // over someone else's packet. Original packets and ACKs keep the forced send.
-        if (t.rslot >= 0 && rt[t.rslot].used && rt[t.rslot].attempt) {
+        if (opt) {
             rt_free(t.rslot);
             return;
         }
@@ -1776,6 +1830,26 @@ static int build(uint8_t* out, uint8_t header, const uint16_t* tc, uint8_t path_
     memcpy(out + i, payload, plen); i += plen;
     return i;
 }
+
+#ifdef SPECTER_XL
+static void txq_expire(uint32_t now) {
+    for (int i = 0; i < TXQ_SIZE; i++) {
+        TxItem& t = txq[i];
+        if (!t.used || now - t.at <= MAX_PACKET_QUEUE_AGE_MS) continue;
+        Pkt p;
+        if (parse(t.buf, t.len, p) && p.ptype != PT_TRACE && p.ptype != PT_MULTIPART) {
+            uint8_t h[8];
+            packet_hash(h, p.ptype, 0, p.payload, p.payload_len);
+            unmark_seen(h);
+        }
+        if (t.rslot >= 0 && rt[t.rslot].used) rt_free(t.rslot);   // frees t too
+        t.used = false;
+        stat_expired++;
+        xl_err_flags |= ERR_EVENT_PKT_EXPIRED;
+        LOGLN("  txq: expired");
+    }
+}
+#endif
 
 static uint32_t delay_for(const Pkt& p, uint8_t factor_x100) {
     uint32_t t = airtime_ms(p.hash_count * p.hash_size + p.payload_len + 2) * factor_x100 / 100;
@@ -2205,7 +2279,7 @@ static const char* handle_ota_flood(const Pkt& p) {
     if (const char* w = region_gate(p.tc[0], p.ptype, p.payload, p.payload_len)) return w;
     for (int k = 0; k < p.hash_count; k++) if (is_own_hash(p.path + k * p.hash_size, p.hash_size)) return "loop";
     int pbytes = p.hash_count * p.hash_size;
-    if (pbytes + p.hash_size > MAX_PATH_SIZE) return "path full";
+    if (pbytes + p.hash_size > MAX_PATH_SIZE || p.hash_count >= 63) return "path full";
     // an identical copy is already waiting to go out
     for (int i = 0; i < TXQ_SIZE; i++)
         if (txq[i].used && ((txq[i].buf[0] >> 2) & 15) == PT_OTA && txq[i].len >= p.payload_len
@@ -2301,8 +2375,10 @@ static const char* handle_flood(const Pkt& p, int8_t snr4) {
 
     if (p.ptype == PT_ADVERT && !advert_verify(p.payload, p.payload_len, p.hash_count)) return "advert sig";
 
+    // The hash count has 6 bits: a 64th 1-byte hash still fits MAX_PATH_SIZE but would wrap
+    // the count to 0 and re-flood the packet as new (MeshCore fb0aab447, canAppendPathHash).
     int pbytes = p.hash_count * p.hash_size;
-    if (pbytes + p.hash_size > MAX_PATH_SIZE) return "path full";
+    if (pbytes + p.hash_size > MAX_PATH_SIZE || p.hash_count >= 63) return "path full";
     uint8_t newpath[MAX_PATH_SIZE];
     memcpy(newpath, p.path, pbytes);
     memcpy(newpath + pbytes, own_pubkey, p.hash_size);
@@ -3490,6 +3566,7 @@ XL_HI static void handle_set(const char* cmd, char* reply) {
     } else if (!strcmp(k, "radio.rxgain")) {
         app.rxgain = !strncmp(v, "on", 2);
         radio.setRxBoostedGainMode(app.rxgain);
+        radio.agcPatch();                              // RadioLib rewrote the retention list
         rx_start();
     } else if (!strcmp(k, "int.thresh")) {
         if (!ok || iv > 60) { strcpy(reply, "Error, range 0-60 dB (0 = off)"); return; }
@@ -4274,6 +4351,18 @@ static void idle_stop(void) {
 }
 #endif
 
+#ifdef SPECTER_XL
+// Stale deadlines (Halo Keymind Cascade 1.19.0.3, Dispatcher::loop next_tx_time rebase): a
+// deadline left alone for a quarter of the millis() wrap (12 days) is moved to "just
+// passed", so a signed comparison can't take it for one still up to 24 days ahead. None of
+// ours is ever set more than 18 h ahead. Without this the console kept the STM32 out of
+// STOP from day 24.8 of uptime, and an old login lockout refused app logins for weeks.
+static void stale_rebase(volatile uint32_t& d) {
+    uint32_t now = millis(), age = now - d;
+    if (age >= (1UL << 30) && age < (3UL << 30)) d = now - 1;
+}
+#endif
+
 void loop(void) {
     IWatchdog.reload();
     uint32_t up = uptime_s();
@@ -4350,6 +4439,8 @@ void loop(void) {
 #ifdef SPECTER_XL
     // agc.reset.interval: warm-sleep the radio to reset its front end (RadioLibWrapper::resetAGC)
     static uint32_t agc_next_ms = 0;
+    stale_rebase(agc_next_ms); stale_rebase(console_until); stale_rebase(xl_lock_until);
+    stale_rebase(disc_until); stale_rebase(nf_next_ms);
     if (app.agc_s && (int32_t)(millis() - agc_next_ms) >= 0) {
         agc_next_ms = millis() + app.agc_s * 1000UL;
         if (!header_seen && !activity_at && !(irq & (RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID))) {

@@ -88,7 +88,6 @@ static void xl_acl_touch_regions(void) { xl_disc_ts = clock_now(); xl_acl_save()
 static uint32_t xl_disc_mod(void) { return xl_disc_ts; }
 
 static uint8_t  xl_reply[180];
-static uint16_t xl_err_flags = 0;                   // status err_events (sticky, as upstream _err_flags)
 #define ERR_EVENT_DIAG1 (1 << 8)                     // a CLI text that isn't valid UTF-8 (upstream 1.19)
 
 // ReplyEchoGuard (upstream 1.19 security fix): FNV-1a hashes of the last 16 CLI replies'
@@ -522,7 +521,9 @@ XL_HI static int xl_request(XlClient* c, uint32_t ts, const uint8_t* req, int le
             put32(p, stat_tx_air_ms / 1000); put32(p, uptime_s());
             put32(p, stat_flood_tx); put32(p, stat_direct_tx);
             put32(p, stat_flood_rx); put32(p, stat_direct_rx);
-            put16(p, xl_err_flags); put16(p, (uint16_t)(int16_t)last_snr4);
+            // ERR_EVENT_WATCHDOG_RESET (MeshCore dev 2dbe0561f): the last reset was the watchdog
+            put16(p, xl_err_flags | (strcmp(reset_why, "watchdog") ? 0 : ERR_EVENT_WATCHDOG_RESET));
+            put16(p, (uint16_t)(int16_t)last_snr4);
             put16(p, 0); put16(p, 0);
             put32(p, stat_rx_air_ms / 1000); put32(p, stat_rx_err);
             return p - xl_reply;

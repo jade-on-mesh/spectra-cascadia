@@ -3,11 +3,88 @@
 All notable changes to Spectra-Cascadia (formerly SPECTER) firmware are documented here.
 
 Version numbers follow the Halo Keymind Cascade release this one tracks (the
-first four numbers, currently 1.19.0.2; its first three are the official
+first four numbers, currently 1.19.0.3; its first three are the official
 MeshCore release, 1.19.0), plus a fifth number for our own releases on that
 base. That number resets to 1 when Keymind Cascade moves. Releases 1.17.1.1
 through 1.18.0.6 used four numbers (official MeshCore + ours); before that,
 internal numbers 2.0–2.6.
+
+## [1.19.0.3.1] - 2027-01-01
+
+Rolls in the repeater-relevant changes from Halo Keymind Cascade **1.19.0.3** (preview
+`keymind-cascade-v1.19.0.3-xiao-s3-wio-preview1`), still on official MeshCore 1.19.0; it also carries official MeshCore
+`dev` fixes that are not in an official release yet. **Auto-ported by the upstream-sync task and not yet tested on
+hardware.** Only the 64-hop fix (a wire fix) is in the standard image; everything else is XL only.
+
+### Fixed
+- A flood that had already crossed 63 repeaters (1-byte path hashes) was forwarded with a 64th hash, which wrapped
+  the 6-bit hash count to 0: it went back on air as a new zero-hop flood and was flooded again by every node that
+  had forgotten it. It is now dropped as "path full". Reachable with the default `flood.max` 64 (standard and XL)
+
+### Fixed (XL)
+- Timers no longer go wrong after 24.8 days of uptime: the console counted as busy (so `radio.irq stop` stopped
+  sleeping) until day 49.7, and a login lockout from weeks earlier could refuse app logins. Deadlines left alone for
+  12 days are now retired
+- A packet waiting for a busy channel is no longer forced out over a packet that is still arriving (preamble or
+  header heard, within its airtime) once the 4 s wait runs out; it waits for that packet to end. Plain interference
+  still times out after 4 s as before, and retries are still dropped
+
+### Changed (XL)
+- Packets still in the TX queue 60 s after being queued (airtime budget used up, busy channel) are dropped instead of
+  going out late. The dropped packet is forgotten by the duplicate filter, so a later copy is forwarded
+- SX1262 AGC lockup workaround under strong off-channel interference, on by default as in Keymind Cascade ("st"
+  mode: register 0x08A3 keeps only bit 0, as in ST's driver; official MeshCore sets bit 0 of 0x08B5 instead). It is
+  added to the chip's retention list next to the RX gain entry, so it survives the sleeps of `agc.reset.interval`
+  and `radio.rxps`. The boot log says `AGC patch failed` if it couldn't be applied
+
+### Added (XL)
+- Status `err_events` (app status screen): bit 3 `ERR_EVENT_WATCHDOG_RESET` when the last reset was the watchdog,
+  bit 4 `ERR_EVENT_PKT_EXPIRED` after a packet expired in the TX queue
+
+### Upstream sync
+Range reviewed: mikecarper/MeshCore `keymindCascade` 1a6e5376 → a72a7643 (Halo Keymind Cascade 1.19.0.2 preview 3 →
+1.19.0.3, tag `keymind-cascade-v1.19.0.3-xiao-s3-wio-preview1`, 783 commits, including official MeshCore `dev`
+through 86751ce7 and #4258), repeater-relevant files. No new official MeshCore release (still `repeater-v1.19.0`).
+
+Ported:
+- [Fix flood path hash count wrapping at 64 hops](https://github.com/mikecarper/MeshCore/commit/fb0aab44793d6d75afdc051b4b34310609602f6d) (official dev; standard and XL)
+- XL: [Drop stale packets from the TX queue](https://github.com/mikecarper/MeshCore/commit/6b5494829aa6f2914c65cbe800300da76414e057) and [its follow-up](https://github.com/mikecarper/MeshCore/commit/c2d354ac0a4556de6fade3367cbef936d205b1a9) (official dev, PR #3394; Keymind's
+  [per-profile version](https://github.com/mikecarper/MeshCore/commit/c38f0936e517b3dba627a7f1c1048665ab3f3973) is the same rule): 60 s max age, seen entry cleared, `ERR_EVENT_PKT_EXPIRED`
+- XL: [Error flag in the repeater status response for watchdog reboots](https://github.com/mikecarper/MeshCore/commit/2dbe0561fa305c607102e9734b147f19382c07e2) (official dev; nRF52 there, the STM32
+  reset flags here)
+- XL: [Prevent stale TX deadlines from blocking relays after weeks of idle time](https://github.com/mikecarper/MeshCore/commit/9ee6ef2c010be386480fd9ad0adc22078e11eadf): our TX queue deadlines are
+  per packet and short-lived, but the same quarter-wrap rebase fixes our console, login-lockout, AGC, discovery and
+  noise-floor deadlines
+- XL: [Keep queued transmissions from cutting off active SX126x LoRa packets](https://github.com/mikecarper/MeshCore/commit/f317de8d7e2ab28261c7d09bc85299f22fc98b7e) (protected receive)
+- XL: SX1262 AGC lockup workaround: official [5c2e3c09](https://github.com/mikecarper/MeshCore/commit/5c2e3c099adf317623be5e7b07424e1a2281c295) / [24c199e3](https://github.com/mikecarper/MeshCore/commit/24c199e31336110e06782dc4f27b8499b93c21e8), with Keymind's
+  [ST default and retention list](https://github.com/mikecarper/MeshCore/commit/1dab20c9b278dca7c593e6e535dd7e838afefe38)
+
+Already have / not applicable:
+- [TRACE and CONTROL payload bounds](https://github.com/mikecarper/MeshCore/commit/ba63c383c4360c710d23f92c568ccb35c247aea9), [PATH payload bounds](https://github.com/mikecarper/MeshCore/commit/a557c2fd882a9689069cea4e703120e0801250e0),
+  [anonymous request reply-path bounds](https://github.com/mikecarper/MeshCore/commit/e7c410b55c3c796cd11bd4145620981d6ee0a47e): already checked
+- [MULTIPART ACK hash](https://github.com/mikecarper/MeshCore/commit/17fb8b9e11fd9f103dec826ca06b5a772fdc6a01): we already hash a multipart ACK as the plain ACK
+- [ClientACL: refuse to delete by an empty key prefix](https://github.com/mikecarper/MeshCore/commit/73afcffad96d979b124f85c5a775f44e3bf70467): `setperm` already refuses an empty key
+- [Reset isReceiving() state in startReceive()](https://github.com/mikecarper/MeshCore/commit/1dbc06335ef6273103d3fc61caed7520fab24584) (#4258): we already clear it after every receive, send and hop
+- [Return the packet to the pool when sendFlood() refuses it](https://github.com/mikecarper/MeshCore/commit/033dd4e6998d2de83091c22632d4b876c020e38d): no packet pool here
+- [Let fresh ACK and PATH traffic pass deferred optional retries](https://github.com/mikecarper/MeshCore/commit/1a04b1eab9d935145489d077c600980ff9c45158): each queued packet already has its own deadline
+- Periodic AGC reset off by default on SX1262 ([40ce686b](https://github.com/mikecarper/MeshCore/commit/40ce686b30f92c3882fd09c1dff1fbad14f5756c)): `agc.reset.interval` already defaults to 0
+- [RXPS sleep limited to the profile's preamble](https://github.com/mikecarper/MeshCore/commit/08c394857de96970ef886cd11ddd00bdb89e7045): `radio.rxps` already sizes its windows from our preamble
+
+Declined:
+- [TX budget fractional refill](https://github.com/mikecarper/MeshCore/commit/02099f855222fc1dcc0275c1e2af43577d3e4d50): our refill runs once per send attempt, not every loop, so the rounding loss is
+  under 1 ms per packet
+- [Filter corrupted flood returns](https://github.com/mikecarper/MeshCore/commit/8f0b054df2d344c4e2c741d559a029212a492be5): a 16-entry path cache plus channel MAC checks; RAM and flash we don't have
+- [repeat.hops / flood.hops](https://github.com/mikecarper/MeshCore/commit/cf8e12eccc421c80fbf6e826d23db6c000b58775) (short-path floods past the battery cutoffs): needs new saved settings and the
+  settings page has no spare room in that block; next candidate if the layout changes
+- `agc.patch` CLI and the one-time AGC timer migration (values under 600 s raised to 600 s): no spare saved setting;
+  we keep the ST mode fixed and leave users' AGC timers alone. [agc.old auto full calibration](https://github.com/mikecarper/MeshCore/commit/820bb160d81d6eb39cd8e86d1b1f6a4c8958a96f),
+  [temporary noise-floor interval](https://github.com/mikecarper/MeshCore/commit/3ac29a05ee3b004a5e805ec4225db866ea6008b4): not ported
+- Frequency hopping (FHSS, [43c99267](https://github.com/mikecarper/MeshCore/commit/43c992674c17bd7b3df5c704ad937efcdff2179c) and follow-ups), SX1262 PRAM retune / radio2 preset recovery,
+  [Public/#hamradio filter preset](https://github.com/mikecarper/MeshCore/commit/bacff47cc9f474391b611c34c8d231668268b449) (filter engine declined before), [ADV_TYPE_NONE adverts](https://github.com/mikecarper/MeshCore/commit/1b2e4404816d70f504443017770712f7780a024f)
+  (companion contacts), SD06/nRF52/ESP32 OTA and bootloaders, Observer/MQTT/Wi-Fi, displays, GPS, sensors: out of scope
+
+Size: standard image 63,356 bytes (EU 63,364), 8 bytes smaller. XL lower 62 KB 56.5 KB used (+728 bytes), static
+RAM 14,576 bytes (+36).
 
 ## [1.19.0.2.4] - 2026-12-19
 

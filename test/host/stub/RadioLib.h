@@ -31,11 +31,21 @@ typedef uint32_t RadioLibIrqFlags_t;
 #define SPI_MODE0 0
 #endif
 struct SPISettings { SPISettings(uint32_t, int, int) {} };
-struct Module { Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&) {} Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&,SPISettings) {} uint8_t crc_reg = 0x10; uint8_t SPIreadRegister(uint32_t) { return crc_reg; } int16_t SPIreadStream(uint16_t, uint8_t* d, size_t) { *d = 220; return 0; } };
+struct Module {
+  Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&) { reset(); } Module(uint32_t,uint32_t,uint32_t,uint32_t,FakeSPI&,SPISettings) { reset(); }
+  uint8_t crc_reg = 0x10;
+  uint8_t regs[0x1000];                                   // SX1262 register space (0x076B reads crc_reg)
+  int reg_writes = 0;
+  void reset() { memset(regs, 0, sizeof(regs)); regs[0x08A3] = 0x95; }   // arbitrary power-on value
+  uint8_t SPIreadRegister(uint32_t a) { return a == 0x076B ? crc_reg : regs[a & 0xFFF]; }
+  void SPIreadRegisterBurst(uint32_t a, size_t n, uint8_t* d) { for (size_t i = 0; i < n; i++) d[i] = SPIreadRegister(a + i); }
+  void SPIwriteRegisterBurst(uint32_t a, const uint8_t* d, size_t n) { for (size_t i = 0; i < n; i++) regs[(a + i) & 0xFFF] = d[i]; reg_writes++; }
+  void SPIwriteRegister(uint32_t a, uint8_t v) { regs[a & 0xFFF] = v; reg_writes++; }
+  int16_t SPIreadStream(uint16_t, uint8_t* d, size_t) { *d = 220; return 0; } };
 struct SX1262 {
   Module* m;
   SX1262(Module* mm) : m(mm) {}
-  int begin(float f,float b,int s,int,int,int,int p,float,bool) { f_khz = (uint32_t)(f * 1000.0f + 0.5f); bw_hz = (uint32_t)(b * 1000.0f + 0.5f); sf = s; pre = p; return 0; }
+  int begin(float f,float b,int s,int,int,int,int p,float,bool) { m->reset(); f_khz = (uint32_t)(f * 1000.0f + 0.5f); bw_hz = (uint32_t)(b * 1000.0f + 0.5f); sf = s; pre = p; return 0; }
   void setRfSwitchPins(int,int) {}
   void setCRC(int) {}
   uint64_t getTimeOnAir(size_t len) { return (uint64_t)(len * 2000 + 40000); } // ~2ms/byte fake
@@ -59,7 +69,10 @@ struct SX1262 {
   int16_t setOutputPower(int) { return 0; }
   bool boosted = false; int sleeps = 0; int scans = 0; int16_t scan_result = RADIOLIB_CHANNEL_FREE;
   int16_t scanChannel() { scans++; return scan_result; }
-  int16_t setRxBoostedGainMode(bool b, bool = true) { boosted = b; return 0; }
+  int16_t setRxBoostedGainMode(bool b, bool persist = true) {   // as RadioLib: replaces the retention list
+    boosted = b; m->regs[0x08AC] = b ? 0x96 : 0x94;
+    if (persist) { const uint8_t d[] = { 1, 0x08, 0xAC }; m->SPIwriteRegisterBurst(0x029F, d, 3); }
+    return 0; }
   int16_t sleep(bool = true) { sleeps++; return 0; }
   int last_cr = 5; int16_t setCodingRate(int c) { last_cr = c; return 0; }
   // radio2: what the radio is tuned to (kHz / Hz as integers for easy checks)

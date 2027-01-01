@@ -98,6 +98,17 @@ int main() {
       clearq(); on_receive(pk, sizeof(pk), 0);
       CHECK(queued() == 0, "flood: duplicate dropped"); clearq(); }
 
+    // ── 1.19.0.3.1: the 6-bit hash count can't wrap at 64 hops (MeshCore fb0aab447)
+    { uint8_t pk[200]; int n = 0;
+      auto mk = [&](int hops, uint8_t salt) {
+          n = 0; pk[n++] = (PT_TXT_MSG << 2) | ROUTE_FLOOD; pk[n++] = (uint8_t)hops;
+          for (int i = 0; i < hops; i++) pk[n++] = other;
+          for (int i = 0; i < 9; i++) pk[n++] = (uint8_t)(salt + i); };
+      mk(62, 0x31); clearq(); on_receive(pk, n, 0);
+      CHECK(queued() == 1 && last_q()->buf[1] == 63, "62 hops: forwarded with hash count 63");
+      mk(63, 0x41); clearq(); on_receive(pk, n, 0);
+      CHECK(queued() == 0, "63 hops: not forwarded (a 64th 1-byte hash would wrap the count to 0)"); clearq(); }
+
     { uint8_t payload[] = { 0xAA,0xBB,0x01,0x02,0x03,0x04,0x05,0x06,0x07 };
       uint16_t tc = transport_code(region_keys[1], PT_TXT_MSG, payload, sizeof(payload));
       uint8_t pk[32]; int n = 0; pk[n++] = (PT_TXT_MSG<<2)|ROUTE_TRANSPORT_FLOOD; memcpy(pk+n, &tc, 2); n += 2;
